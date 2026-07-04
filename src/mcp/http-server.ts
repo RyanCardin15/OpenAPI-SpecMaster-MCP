@@ -1,78 +1,175 @@
-#!/usr/bin/env node
-
+import { randomUUID } from 'node:crypto';
+import type { Server as HttpServer } from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { 
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
-  Tool,
   McpError,
-  ErrorCode
+  ErrorCode,
+  isInitializeRequest,
 } from '@modelcontextprotocol/sdk/types.js';
-import { OpenAPIParser } from '../utils/openapi-parser.js';
 import { generateAnalytics } from '../utils/analytics.js';
-import { EndpointData, OpenAPISpec } from '../types/openapi.js';
+import { OpenAPIToolHandlers, toolDefinitions } from './tool-handlers.js';
+
+const PROXY_TIMEOUT_MS = 30000;
 
 export class OpenAPIExplorerHTTPServer {
   private app: express.Application;
-  private server: Server;
-  private parser: OpenAPIParser;
-  private currentSpec: OpenAPISpec | null = null;
-  private currentEndpoints: EndpointData[] = [];
+  private handlers: OpenAPIToolHandlers;
+  private sseClients: express.Response[] = [];
   private port: number;
+  private httpServer: HttpServer | null = null;
+  // Active Streamable HTTP transports keyed by MCP session id. Every session
+  // shares the single `this.handlers` instance, so a spec loaded via /api/sync
+  // (or any REST route) is immediately visible to streamable-HTTP clients and
+  // vice versa.
+  private transports: Record<string, StreamableHTTPServerTransport> = {};
 
   constructor(port: number = 3001) {
     this.port = port;
     this.app = express();
-    this.parser = new OpenAPIParser();
-    
-    this.server = new Server(
-      {
-        name: 'openapi-explorer-http',
-        version: '1.0.0',
-      },
-      {
-        capabilities: {
-          tools: {},
-        },
-      }
-    );
+    this.handlers = new OpenAPIToolHandlers({
+      // When a spec is loaded via the load_openapi_spec tool, broadcast it
+      // to connected SSE clients just like /api/sync does.
+      onSpecLoaded: () => this.broadcastSpecUpdate('tool'),
+    });
 
     this.setupMiddleware();
     this.setupRoutes();
-    this.setupToolHandlers();
   }
 
   private setupMiddleware() {
     this.app.use(cors({
       origin: '*',
-      methods: ['GET', 'POST', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'Mcp-Session-Id', 'Last-Event-ID'],
+      exposedHeaders: ['Mcp-Session-Id'],
     }));
-    
+
     this.app.use(express.json({ limit: '10mb' }));
     this.app.use(express.urlencoded({ extended: true }));
+  }
 
-    // Request logging removed
+  // Build a low-level MCP Server wired to the shared tool handlers. A fresh
+  // Server is created per Streamable HTTP session, but they all delegate to the
+  // same `this.handlers`, keeping spec state consistent across every transport.
+  private createMcpServer(): Server {
+    const server = new Server(
+      { name: 'openapi-explorer', version: '1.2.0' },
+      { capabilities: { tools: {} } }
+    );
+
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: toolDefinitions,
+    }));
+
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const { name, arguments: args } = request.params;
+      try {
+        return await this.handlers.callTool(name, args);
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Error: ${error instanceof Error ? error.message : 'Unknown error occurred'}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+    });
+
+    return server;
   }
 
   private setupRoutes() {
     // Health check
     this.app.get('/health', (req, res) => {
-      res.json({ 
-        status: 'healthy', 
+      res.json({
+        status: 'healthy',
         timestamp: new Date().toISOString(),
-        hasSpec: !!this.currentSpec,
-        endpoints: this.currentEndpoints.length
+        hasSpec: !!this.handlers.currentSpec,
+        endpoints: this.handlers.currentEndpoints.length
       });
     });
+
+    // ---------------------------------------------------------------------
+    // Modern MCP Streamable HTTP transport (POST/GET/DELETE on exact `/mcp`).
+    // Express matches these exact paths only, so they never collide with the
+    // legacy `/mcp/tools/*`, `/mcp/stream`, or `/mcp/execute` sub-paths below.
+    // Stateful: an `initialize` POST mints a session id (returned via the
+    // Mcp-Session-Id header); subsequent POST/GET/DELETE reuse it.
+    // ---------------------------------------------------------------------
+    this.app.post('/mcp', async (req, res) => {
+      try {
+        const sessionId = req.headers['mcp-session-id'] as string | undefined;
+        let transport: StreamableHTTPServerTransport;
+
+        if (sessionId && this.transports[sessionId]) {
+          // Reuse the transport for an established session.
+          transport = this.transports[sessionId];
+        } else if (!sessionId && isInitializeRequest(req.body)) {
+          // New initialization request: create a transport + MCP server pair.
+          transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => randomUUID(),
+            onsessioninitialized: (sid) => {
+              this.transports[sid] = transport;
+            },
+          });
+
+          transport.onclose = () => {
+            if (transport.sessionId) {
+              delete this.transports[transport.sessionId];
+            }
+          };
+
+          const server = this.createMcpServer();
+          await server.connect(transport);
+        } else {
+          res.status(400).json({
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Bad Request: No valid session ID provided' },
+            id: null,
+          });
+          return;
+        }
+
+        await transport.handleRequest(req, res, req.body);
+      } catch (error) {
+        console.error('Error handling MCP POST request:', error);
+        if (!res.headersSent) {
+          res.status(500).json({
+            jsonrpc: '2.0',
+            error: { code: -32603, message: 'Internal server error' },
+            id: null,
+          });
+        }
+      }
+    });
+
+    // GET (server->client SSE stream) and DELETE (session teardown) reuse the
+    // transport bound to the supplied session id.
+    const handleSessionRequest = async (req: express.Request, res: express.Response) => {
+      const sessionId = req.headers['mcp-session-id'] as string | undefined;
+      if (!sessionId || !this.transports[sessionId]) {
+        res.status(400).send('Invalid or missing session ID');
+        return;
+      }
+      const transport = this.transports[sessionId];
+      await transport.handleRequest(req, res);
+    };
+
+    this.app.get('/mcp', handleSessionRequest);
+    this.app.delete('/mcp', handleSessionRequest);
 
     // MCP protocol endpoints
     this.app.post('/mcp/tools/list', async (req, res) => {
       try {
-        const result = await this.handleListTools();
-        res.json(result);
+        res.json({ tools: toolDefinitions });
       } catch (error) {
         this.handleError(res, error);
       }
@@ -88,7 +185,7 @@ export class OpenAPIExplorerHTTPServer {
       }
     });
 
-    // Streaming endpoint for real-time updates
+    // Streaming endpoint for real-time updates (SSE)
     this.app.get('/mcp/stream', (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -97,53 +194,198 @@ export class OpenAPIExplorerHTTPServer {
         'Access-Control-Allow-Origin': '*',
       });
 
+      // Register client
+      this.sseClients.push(res);
+
       // Send initial connection message
-      res.write(`data: ${JSON.stringify({ 
-        type: 'connection', 
+      res.write(`data: ${JSON.stringify({
+        type: 'connection',
         message: 'Connected to OpenAPI Explorer MCP Server',
         timestamp: new Date().toISOString()
       })}\n\n`);
 
+      // If a specification is already loaded, push it immediately to this client
+      if (this.handlers.currentSpec) {
+        res.write(`data: ${JSON.stringify({
+          type: 'spec_updated',
+          source: 'server',
+          name: this.handlers.currentSpec.info?.title || 'API Spec',
+          spec: this.handlers.currentSpec,
+          endpoints: this.handlers.currentEndpoints
+        })}\n\n`);
+      }
+
       // Keep connection alive
       const keepAlive = setInterval(() => {
-        res.write(`data: ${JSON.stringify({ 
-          type: 'ping', 
-          timestamp: new Date().toISOString() 
+        res.write(`data: ${JSON.stringify({
+          type: 'ping',
+          timestamp: new Date().toISOString()
         })}\n\n`);
       }, 30000);
 
       req.on('close', () => {
         clearInterval(keepAlive);
+        this.sseClients = this.sseClients.filter(client => client !== res);
       });
+    });
+
+    // Real-time synchronization endpoint
+    this.app.post('/api/sync', async (req, res) => {
+      try {
+        const { spec, name } = req.body;
+        if (!spec) {
+          return res.status(400).json({ error: 'Missing specification data in request body' });
+        }
+
+        // Handle both stringified and object formats
+        const specContent = typeof spec === 'string' ? spec : JSON.stringify(spec);
+        await this.handlers.loadSpecFromText(specContent);
+
+        // Broadcast to all active SSE streams
+        this.broadcastSpecUpdate('sync', name);
+
+        res.json({
+          success: true,
+          message: 'Specification updated and synchronized',
+          endpoints: this.handlers.currentEndpoints.length
+        });
+      } catch (error) {
+        console.error('Error synchronizing spec:', error);
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unknown error during synchronization'
+        });
+      }
+    });
+
+    // CORS Proxy / Request Runner for Visual API Testing
+    this.app.post('/api/proxy', async (req, res) => {
+      try {
+        const { url, method, headers, body } = req.body;
+        if (!url) {
+          return res.status(400).json({ error: 'Missing url in request body' });
+        }
+
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(url);
+        } catch {
+          return res.status(400).json({ error: `Invalid url: ${url}` });
+        }
+
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          return res.status(400).json({ error: `Unsupported protocol: ${parsedUrl.protocol} (only http: and https: are allowed)` });
+        }
+
+        console.log(`Executing proxied request: ${method || 'GET'} ${url}`);
+
+        const isHttps = parsedUrl.protocol === 'https:';
+        const client = isHttps ? await import('https') : await import('http');
+
+        const requestHeaders = { ...headers };
+
+        if (!requestHeaders['user-agent']) {
+          requestHeaders['user-agent'] = 'OpenAPI-Spec-Master-Agent/1.0';
+        }
+
+        let requestBodyString = '';
+        if (body) {
+          requestBodyString = typeof body === 'string' ? body : JSON.stringify(body);
+          if (!requestHeaders['content-length'] && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+            requestHeaders['content-length'] = Buffer.byteLength(requestBodyString);
+          }
+        }
+
+        const options = {
+          method: method || 'GET',
+          headers: requestHeaders,
+          timeout: PROXY_TIMEOUT_MS
+        };
+
+        const startTime = Date.now();
+
+        const request = client.request(url, options, (response) => {
+          let responseData = '';
+          response.on('data', (chunk) => {
+            responseData += chunk;
+          });
+
+          response.on('end', () => {
+            const duration = Date.now() - startTime;
+            let responseBody = responseData;
+
+            const contentType = response.headers['content-type'] || '';
+            if (contentType.includes('application/json')) {
+              try {
+                responseBody = JSON.parse(responseData);
+              } catch {
+                // Keep raw
+              }
+            }
+
+            res.json({
+              status: response.statusCode,
+              statusText: response.statusMessage,
+              headers: response.headers,
+              duration,
+              body: responseBody
+            });
+          });
+        });
+
+        request.on('error', (err) => {
+          console.error('Proxied request failed:', err);
+          res.status(500).json({
+            error: `Failed to execute request: ${err.message}`
+          });
+        });
+
+        request.on('timeout', () => {
+          request.destroy();
+          res.status(504).json({
+            error: `Request timed out (${PROXY_TIMEOUT_MS / 1000}s)`
+          });
+        });
+
+        if (requestBodyString) {
+          request.write(requestBodyString);
+        }
+        request.end();
+
+      } catch (error) {
+        console.error('CORS proxy error:', error);
+        res.status(500).json({
+          error: error instanceof Error ? error.message : 'Unknown error during proxied request'
+        });
+      }
     });
 
     // API information endpoint
     this.app.get('/api/info', (req, res) => {
-      if (!this.currentSpec) {
+      if (!this.handlers.currentSpec) {
         return res.status(404).json({ error: 'No OpenAPI specification loaded' });
       }
 
       res.json({
-        title: this.currentSpec.info.title,
-        version: this.currentSpec.info.version,
-        description: this.currentSpec.info.description,
-        endpoints: this.currentEndpoints.length,
-        analytics: generateAnalytics(this.currentEndpoints)
+        title: this.handlers.currentSpec.info.title,
+        version: this.handlers.currentSpec.info.version,
+        description: this.handlers.currentSpec.info.description,
+        endpoints: this.handlers.currentEndpoints.length,
+        analytics: generateAnalytics(this.handlers.currentEndpoints)
       });
     });
 
     // Direct endpoint search
     this.app.get('/api/endpoints', (req, res) => {
-      if (!this.currentEndpoints.length) {
+      if (!this.handlers.currentEndpoints.length) {
         return res.status(404).json({ error: 'No endpoints available' });
       }
 
       const { query, method, tag, limit = 50 } = req.query;
-      let filtered = [...this.currentEndpoints];
+      let filtered = [...this.handlers.currentEndpoints];
 
       if (query) {
         const searchTerm = (query as string).toLowerCase();
-        filtered = filtered.filter(ep => 
+        filtered = filtered.filter(ep =>
           ep.path.toLowerCase().includes(searchTerm) ||
           ep.summary?.toLowerCase().includes(searchTerm) ||
           ep.description?.toLowerCase().includes(searchTerm)
@@ -189,33 +431,33 @@ export class OpenAPIExplorerHTTPServer {
 
         try {
           // Send start event
-          res.write(`data: ${JSON.stringify({ 
-            type: 'start', 
-            tool, 
-            timestamp: new Date().toISOString() 
+          res.write(`data: ${JSON.stringify({
+            type: 'start',
+            tool,
+            timestamp: new Date().toISOString()
           })}\n\n`);
 
           const result = await this.handleCallTool(tool, args);
 
           // Send result event
-          res.write(`data: ${JSON.stringify({ 
-            type: 'result', 
+          res.write(`data: ${JSON.stringify({
+            type: 'result',
             data: result,
-            timestamp: new Date().toISOString() 
+            timestamp: new Date().toISOString()
           })}\n\n`);
 
           // Send completion event
-          res.write(`data: ${JSON.stringify({ 
-            type: 'complete', 
-            timestamp: new Date().toISOString() 
+          res.write(`data: ${JSON.stringify({
+            type: 'complete',
+            timestamp: new Date().toISOString()
           })}\n\n`);
 
           res.end();
         } catch (error) {
-          res.write(`data: ${JSON.stringify({ 
-            type: 'error', 
+          res.write(`data: ${JSON.stringify({
+            type: 'error',
             error: error instanceof Error ? error.message : 'Unknown error',
-            timestamp: new Date().toISOString() 
+            timestamp: new Date().toISOString()
           })}\n\n`);
           res.end();
         }
@@ -233,265 +475,37 @@ export class OpenAPIExplorerHTTPServer {
     this.app.get('/docs', (req, res) => {
       res.json({
         name: 'OpenAPI Explorer MCP Server',
-        version: '1.0.0',
+        version: '1.2.0',
         description: 'HTTP transport for OpenAPI specification analysis and exploration',
         endpoints: {
           'GET /health': 'Server health check',
-          'POST /mcp/tools/list': 'List available MCP tools',
-          'POST /mcp/tools/call': 'Execute an MCP tool',
-          'GET /mcp/stream': 'Server-sent events stream',
+          'POST /mcp': 'MCP Streamable HTTP transport (initialize + JSON-RPC)',
+          'GET /mcp': 'MCP Streamable HTTP server->client SSE stream (requires session id)',
+          'DELETE /mcp': 'Terminate an MCP Streamable HTTP session',
+          'POST /mcp/tools/list': 'List available MCP tools (legacy REST)',
+          'POST /mcp/tools/call': 'Execute an MCP tool (legacy REST)',
+          'GET /mcp/stream': 'Server-sent events stream for spec updates',
           'POST /mcp/execute': 'Execute tool with optional streaming',
+          'POST /api/sync': 'Synchronize an OpenAPI specification',
+          'POST /api/proxy': 'Proxy an API request for testing',
           'GET /api/info': 'Get loaded API information',
           'GET /api/endpoints': 'Search endpoints directly',
           'GET /docs': 'This documentation'
         },
-        tools: [
-          'load_openapi_spec',
-          'get_api_overview',
-          'search_endpoints',
-          'get_endpoint_details',
-          'generate_code_examples',
-          'get_api_analytics',
-          'validate_api_design',
-          'export_documentation'
-        ]
+        tools: toolDefinitions.map(tool => tool.name)
       });
     });
   }
 
-  private setupToolHandlers() {
-    // Use the same tool handlers as the stdio server
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => {
-      return {
-        tools: [
-          {
-            name: 'load_openapi_spec',
-            description: 'Load and parse an OpenAPI specification from text, URL, or file content',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                source: {
-                  type: 'string',
-                  description: 'The source of the OpenAPI spec (text content, URL, or file content)',
-                },
-                sourceType: {
-                  type: 'string',
-                  enum: ['text', 'url'],
-                  description: 'Type of source: text (JSON/YAML content) or url',
-                  default: 'text',
-                },
-              },
-              required: ['source'],
-            },
-          },
-          {
-            name: 'get_api_overview',
-            description: 'Get a comprehensive overview of the loaded API including basic info, statistics, and analytics',
-            inputSchema: {
-              type: 'object',
-              properties: {},
-            },
-          },
-          {
-            name: 'search_endpoints',
-            description: 'Search and filter API endpoints with advanced criteria',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: {
-                  type: 'string',
-                  description: 'Search query for endpoint paths, summaries, or descriptions',
-                },
-                methods: {
-                  type: 'array',
-                  items: { type: 'string' },
-                  description: 'Filter by HTTP methods (GET, POST, PUT, DELETE, etc.)',
-                },
-                tags: {
-                  type: 'array',
-                  items: { type: 'string' },
-                  description: 'Filter by endpoint tags',
-                },
-                complexity: {
-                  type: 'array',
-                  items: { type: 'string', enum: ['low', 'medium', 'high'] },
-                  description: 'Filter by endpoint complexity level',
-                },
-                deprecated: {
-                  type: 'boolean',
-                  description: 'Filter by deprecation status',
-                },
-                hasParameters: {
-                  type: 'boolean',
-                  description: 'Filter endpoints that have parameters',
-                },
-                hasRequestBody: {
-                  type: 'boolean',
-                  description: 'Filter endpoints that require a request body',
-                },
-              },
-            },
-          },
-          {
-            name: 'get_endpoint_details',
-            description: 'Get detailed information about a specific endpoint',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                method: {
-                  type: 'string',
-                  description: 'HTTP method (GET, POST, etc.)',
-                },
-                path: {
-                  type: 'string',
-                  description: 'Endpoint path',
-                },
-              },
-              required: ['method', 'path'],
-            },
-          },
-          {
-            name: 'generate_code_examples',
-            description: 'Generate code examples for specific endpoints in various languages',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                method: {
-                  type: 'string',
-                  description: 'HTTP method',
-                },
-                path: {
-                  type: 'string',
-                  description: 'Endpoint path',
-                },
-                language: {
-                  type: 'string',
-                  enum: ['curl', 'javascript', 'python', 'typescript'],
-                  description: 'Programming language for the example',
-                  default: 'curl',
-                },
-              },
-              required: ['method', 'path'],
-            },
-          },
-          {
-            name: 'get_api_analytics',
-            description: 'Get comprehensive analytics and insights about the API',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                includeDistributions: {
-                  type: 'boolean',
-                  description: 'Include method, tag, and complexity distributions',
-                  default: true,
-                },
-              },
-            },
-          },
-          {
-            name: 'validate_api_design',
-            description: 'Analyze the API design and provide recommendations for improvements',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                focus: {
-                  type: 'string',
-                  enum: ['security', 'performance', 'design', 'documentation', 'all'],
-                  description: 'Focus area for validation',
-                  default: 'all',
-                },
-              },
-            },
-          },
-          {
-            name: 'export_documentation',
-            description: 'Export API documentation in various formats',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                format: {
-                  type: 'string',
-                  enum: ['markdown', 'json', 'summary'],
-                  description: 'Export format',
-                  default: 'markdown',
-                },
-                includeExamples: {
-                  type: 'boolean',
-                  description: 'Include code examples in export',
-                  default: true,
-                },
-                includeAnalytics: {
-                  type: 'boolean',
-                  description: 'Include analytics in export',
-                  default: false,
-                },
-              },
-            },
-          },
-        ] satisfies Tool[],
-      };
-    });
-
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
-      const { name, arguments: args } = request.params;
-      return await this.handleCallTool(name, args);
-    });
-  }
-
-  private async handleListTools() {
-    // Return the tools list directly since we know what tools we have
-    return {
-      tools: [
-        {
-          name: 'load_openapi_spec',
-          description: 'Load and parse an OpenAPI specification from text, URL, or file content',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              source: {
-                type: 'string',
-                description: 'The source of the OpenAPI spec (text content, URL, or file content)',
-              },
-              sourceType: {
-                type: 'string',
-                enum: ['text', 'url'],
-                description: 'Type of source: text (JSON/YAML content) or url',
-                default: 'text',
-              },
-            },
-            required: ['source'],
-          },
-        },
-        // Add other tools here...
-      ],
-    };
-  }
-
   private async handleCallTool(name: string, args: any) {
     try {
-      switch (name) {
-        case 'load_openapi_spec':
-          return await this.loadOpenAPISpec(args);
-        case 'get_api_overview':
-          return await this.getAPIOverview();
-        case 'search_endpoints':
-          return await this.searchEndpoints(args);
-        case 'get_endpoint_details':
-          return await this.getEndpointDetails(args);
-        case 'generate_code_examples':
-          return await this.generateCodeExamples(args);
-        case 'get_api_analytics':
-          return await this.getAPIAnalytics(args);
-        case 'validate_api_design':
-          return await this.validateAPIDesign(args);
-        case 'export_documentation':
-          return await this.exportDocumentation(args);
-        default:
-          throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
-      }
+      return await this.handlers.callTool(name, args);
     } catch (error) {
       if (error instanceof McpError) {
         throw error;
+      }
+      if (error instanceof Error && error.message.startsWith('Unknown tool:')) {
+        throw new McpError(ErrorCode.MethodNotFound, error.message);
       }
       throw new McpError(
         ErrorCode.InternalError,
@@ -518,529 +532,60 @@ export class OpenAPIExplorerHTTPServer {
     }
   }
 
-  // Tool implementation methods (same as stdio server)
-  private async loadOpenAPISpec(args: any) {
-    const { source, sourceType = 'text' } = args;
-
-    try {
-      let spec: OpenAPISpec;
-      
-      if (sourceType === 'url') {
-        spec = await this.parser.parseFromUrl(source);
-      } else {
-        spec = await this.parser.parseFromText(source);
-      }
-
-      this.currentSpec = spec;
-      this.currentEndpoints = this.parser.extractEndpoints();
-
-      const analytics = generateAnalytics(this.currentEndpoints);
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `✅ Successfully loaded OpenAPI specification!
-
-**API Information:**
-- Title: ${spec.info.title}
-- Version: ${spec.info.version}
-- Description: ${spec.info.description || 'No description provided'}
-- OpenAPI Version: ${spec.openapi}
-
-**Statistics:**
-- Total Endpoints: ${this.currentEndpoints.length}
-- HTTP Methods: ${Object.keys(analytics.methodDistribution).join(', ')}
-- Tags: ${Object.keys(analytics.tagDistribution).length}
-- Deprecated Endpoints: ${analytics.deprecatedCount}
-
-The API specification has been loaded and is ready for exploration. You can now use other tools to search endpoints, get analytics, generate code examples, and more!`,
-          },
-        ],
-      };
-    } catch (error) {
-      throw new McpError(
-        ErrorCode.InvalidRequest,
-        `Failed to load OpenAPI spec: ${error instanceof Error ? error.message : 'Unknown error'}`
-      );
-    }
-  }
-
-  private async getAPIOverview() {
-    if (!this.currentSpec || !this.currentEndpoints.length) {
-      throw new McpError(
-        ErrorCode.InvalidRequest,
-        'No OpenAPI specification loaded. Please load a spec first using load_openapi_spec.'
-      );
-    }
-
-    const analytics = generateAnalytics(this.currentEndpoints);
-    const tags = this.parser.getAllTags();
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `# ${this.currentSpec.info.title} - API Overview
-
-## Basic Information
-- **Version:** ${this.currentSpec.info.version}
-- **OpenAPI Version:** ${this.currentSpec.openapi}
-- **Description:** ${this.currentSpec.info.description || 'No description provided'}
-
-## Statistics
-- **Total Endpoints:** ${analytics.totalEndpoints}
-- **Deprecated Endpoints:** ${analytics.deprecatedCount} (${((analytics.deprecatedCount / analytics.totalEndpoints) * 100).toFixed(1)}%)
-- **Average Parameters per Endpoint:** ${analytics.averageParametersPerEndpoint.toFixed(1)}
-- **Security Schemes:** ${analytics.securitySchemes.length}
-
-## HTTP Methods Distribution
-${Object.entries(analytics.methodDistribution)
-  .map(([method, count]) => `- **${method}:** ${count} endpoints`)
-  .join('\n')}
-
-## Tags (${tags.length})
-${tags.length > 0 ? tags.map(tag => `- ${tag}`).join('\n') : 'No tags defined'}
-
-## Complexity Distribution
-${Object.entries(analytics.complexityDistribution)
-  .map(([complexity, count]) => `- **${complexity.charAt(0).toUpperCase() + complexity.slice(1)}:** ${count} endpoints`)
-  .join('\n')}`,
-        },
-      ],
-    };
-  }
-
-  private async searchEndpoints(args: any) {
-    if (!this.currentEndpoints.length) {
-      throw new McpError(ErrorCode.InvalidRequest, 'No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const {
-      query,
-      methods,
-      tags,
-      complexity,
-      deprecated,
-      hasParameters,
-      hasRequestBody,
-    } = args;
-
-    let filteredEndpoints = [...this.currentEndpoints];
-
-    // Apply filters (same logic as stdio server)
-    if (query) {
-      const searchTerm = query.toLowerCase();
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.path.toLowerCase().includes(searchTerm) ||
-        endpoint.summary?.toLowerCase().includes(searchTerm) ||
-        endpoint.description?.toLowerCase().includes(searchTerm) ||
-        endpoint.tags.some(tag => tag.toLowerCase().includes(searchTerm))
-      );
-    }
-
-    if (methods && methods.length > 0) {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        methods.includes(endpoint.method)
-      );
-    }
-
-    if (tags && tags.length > 0) {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.tags.some(tag => tags.includes(tag))
-      );
-    }
-
-    if (complexity && complexity.length > 0) {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.complexity && complexity.includes(endpoint.complexity)
-      );
-    }
-
-    if (typeof deprecated === 'boolean') {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.deprecated === deprecated
-      );
-    }
-
-    if (typeof hasParameters === 'boolean') {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        (endpoint.parameters.length > 0) === hasParameters
-      );
-    }
-
-    if (typeof hasRequestBody === 'boolean') {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        !!endpoint.requestBody === hasRequestBody
-      );
-    }
-
-    const results = filteredEndpoints.slice(0, 20);
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `# Search Results
-
-Found **${filteredEndpoints.length}** endpoints matching your criteria${filteredEndpoints.length > 20 ? ' (showing first 20)' : ''}:
-
-${results.map(endpoint => `
-## ${endpoint.method} ${endpoint.path}
-- **Summary:** ${endpoint.summary || 'No summary'}
-- **Tags:** ${endpoint.tags.join(', ') || 'None'}
-- **Complexity:** ${endpoint.complexity || 'Unknown'}
-- **Parameters:** ${endpoint.parameters.length}
-- **Deprecated:** ${endpoint.deprecated ? 'Yes' : 'No'}
-- **Has Request Body:** ${endpoint.requestBody ? 'Yes' : 'No'}
-${endpoint.description ? `- **Description:** ${endpoint.description}` : ''}
-`).join('\n')}`,
-        },
-      ],
-    };
-  }
-
-  private async getEndpointDetails(args: any) {
-    if (!this.currentEndpoints.length) {
-      throw new McpError(ErrorCode.InvalidRequest, 'No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const { method, path } = args;
-    const endpoint = this.currentEndpoints.find(
-      ep => ep.method.toLowerCase() === method.toLowerCase() && ep.path === path
-    );
-
-    if (!endpoint) {
-      throw new McpError(ErrorCode.InvalidRequest, `Endpoint ${method} ${path} not found.`);
-    }
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `# ${endpoint.method} ${endpoint.path}
-
-## Overview
-- **Summary:** ${endpoint.summary || 'No summary provided'}
-- **Description:** ${endpoint.description || 'No description provided'}
-- **Tags:** ${endpoint.tags.join(', ') || 'None'}
-- **Deprecated:** ${endpoint.deprecated ? '⚠️ Yes' : '✅ No'}
-- **Complexity:** ${endpoint.complexity || 'Unknown'}
-
-## Parameters (${endpoint.parameters.length})
-${endpoint.parameters.length > 0 ? 
-  endpoint.parameters.map(param => `
-### ${param.name} (${param.in})
-- **Type:** ${(param.schema && 'type' in param.schema) ? param.schema.type : 'Unknown'}
-- **Required:** ${param.required ? 'Yes' : 'No'}
-- **Description:** ${param.description || 'No description'}
-`).join('\n') : 'No parameters'}
-
-## Request Body
-${endpoint.requestBody ? 'This endpoint accepts a request body' : 'No request body required'}
-
-## Responses
-${Object.entries(endpoint.responses).map(([code, response]) => `
-### ${code}
-${response.description}
-`).join('\n')}`,
-        },
-      ],
-    };
-  }
-
-  private async generateCodeExamples(args: any) {
-    if (!this.currentEndpoints.length) {
-      throw new McpError(ErrorCode.InvalidRequest, 'No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const { method, path, language = 'curl' } = args;
-    const endpoint = this.currentEndpoints.find(
-      ep => ep.method.toLowerCase() === method.toLowerCase() && ep.path === path
-    );
-
-    if (!endpoint) {
-      throw new McpError(ErrorCode.InvalidRequest, `Endpoint ${method} ${path} not found.`);
-    }
-
-    let example = '';
-
-    switch (language) {
-      case 'curl':
-        example = this.generateCurlExample(endpoint);
-        break;
-      case 'javascript':
-        example = this.generateJavaScriptExample(endpoint);
-        break;
-      case 'python':
-        example = this.generatePythonExample(endpoint);
-        break;
-      case 'typescript':
-        example = this.generateTypeScriptExample(endpoint);
-        break;
-      default:
-        throw new McpError(ErrorCode.InvalidRequest, `Unsupported language: ${language}`);
-    }
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `# Code Example: ${endpoint.method} ${endpoint.path}
-
-## ${language.charAt(0).toUpperCase() + language.slice(1)} Example
-
-\`\`\`${language === 'typescript' ? 'typescript' : language}
-${example}
-\`\`\`
-
-## Endpoint Details
-- **Summary:** ${endpoint.summary || 'No summary'}
-- **Parameters:** ${endpoint.parameters.length}
-- **Request Body:** ${endpoint.requestBody ? 'Required' : 'Not required'}`,
-        },
-      ],
-    };
-  }
-
-  private async getAPIAnalytics(args: any) {
-    if (!this.currentEndpoints.length) {
-      throw new McpError(ErrorCode.InvalidRequest, 'No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const { includeDistributions = true } = args;
-    const analytics = generateAnalytics(this.currentEndpoints);
-
-    let result = `# API Analytics
-
-## Overview Statistics
-- **Total Endpoints:** ${analytics.totalEndpoints}
-- **Deprecated Endpoints:** ${analytics.deprecatedCount} (${((analytics.deprecatedCount / analytics.totalEndpoints) * 100).toFixed(1)}%)
-- **Average Parameters per Endpoint:** ${analytics.averageParametersPerEndpoint.toFixed(1)}
-- **Security Schemes:** ${analytics.securitySchemes.length}
-
-## Security Analysis
-${analytics.securitySchemes.length > 0 ? 
-  `**Security Schemes Used:** ${analytics.securitySchemes.join(', ')}` : 
-  '⚠️ **No security schemes detected** - Consider adding authentication'}`;
-
-    if (includeDistributions) {
-      result += `
-
-## Method Distribution
-${Object.entries(analytics.methodDistribution)
-  .sort(([,a], [,b]) => (b as number) - (a as number))
-  .map(([method, count]) => `- **${method}:** ${count} endpoints (${(((count as number) / analytics.totalEndpoints) * 100).toFixed(1)}%)`)
-  .join('\n')}
-
-## Complexity Distribution
-${Object.entries(analytics.complexityDistribution)
-  .map(([complexity, count]) => `- **${complexity.charAt(0).toUpperCase() + complexity.slice(1)}:** ${count} endpoints (${(((count as number) / analytics.totalEndpoints) * 100).toFixed(1)}%)`)
-  .join('\n')}`;
-    }
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: result,
-        },
-      ],
-    };
-  }
-
-  private async validateAPIDesign(args: any) {
-    if (!this.currentEndpoints.length) {
-      throw new McpError(ErrorCode.InvalidRequest, 'No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const { focus = 'all' } = args;
-    const analytics = generateAnalytics(this.currentEndpoints);
-    const recommendations: string[] = [];
-
-    // Security validation
-    if (focus === 'security' || focus === 'all') {
-      if (analytics.securitySchemes.length === 0) {
-        recommendations.push('🔒 **Security:** No security schemes detected. Consider adding authentication to protect your API.');
-      }
-    }
-
-    // Documentation validation
-    if (focus === 'documentation' || focus === 'all') {
-      const undocumentedEndpoints = this.currentEndpoints.filter(ep => !ep.summary && !ep.description);
-      if (undocumentedEndpoints.length > 0) {
-        recommendations.push(`📝 **Documentation:** ${undocumentedEndpoints.length} endpoints lack summaries or descriptions.`);
-      }
-    }
-
-    if (recommendations.length === 0) {
-      recommendations.push('✅ **Great job!** No major issues detected in your API design.');
-    }
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: `# API Design Validation Report
-
-## Analysis Focus: ${focus.charAt(0).toUpperCase() + focus.slice(1)}
-
-## Recommendations
-
-${recommendations.map(rec => rec).join('\n\n')}
-
-## Summary Statistics
-- **Total Endpoints:** ${analytics.totalEndpoints}
-- **Security Coverage:** ${((this.currentEndpoints.filter(ep => ep.security && ep.security.length > 0).length / analytics.totalEndpoints) * 100).toFixed(1)}%
-- **Documentation Coverage:** ${((this.currentEndpoints.filter(ep => ep.summary || ep.description).length / analytics.totalEndpoints) * 100).toFixed(1)}%`,
-        },
-      ],
-    };
-  }
-
-  private async exportDocumentation(args: any) {
-    if (!this.currentSpec || !this.currentEndpoints.length) {
-      throw new McpError(ErrorCode.InvalidRequest, 'No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const { format = 'markdown', includeExamples = true, includeAnalytics = false } = args;
-    
-    if (format === 'summary') {
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `# ${this.currentSpec.info.title} - API Summary
-
-**Version:** ${this.currentSpec.info.version}
-**Total Endpoints:** ${this.currentEndpoints.length}
-
-## All Endpoints
-${this.currentEndpoints.map(ep => `- ${ep.method} ${ep.path}${ep.summary ? ` - ${ep.summary}` : ''}`).join('\n')}`,
-          },
-        ],
-      };
-    }
-
-    // Default markdown format
-    let markdown = `# ${this.currentSpec.info.title}
-
-**Version:** ${this.currentSpec.info.version}
-**OpenAPI Version:** ${this.currentSpec.openapi}
-
-${this.currentSpec.info.description ? `## Description\n${this.currentSpec.info.description}\n` : ''}
-
-## Endpoints (${this.currentEndpoints.length})
-
-`;
-
-    for (const endpoint of this.currentEndpoints.slice(0, 10)) { // Limit for HTTP response
-      markdown += `### ${endpoint.method} ${endpoint.path}\n\n`;
-      
-      if (endpoint.summary) {
-        markdown += `**Summary:** ${endpoint.summary}\n\n`;
-      }
-
-      if (includeExamples) {
-        markdown += `**Example:**\n\`\`\`bash\n${this.generateCurlExample(endpoint)}\n\`\`\`\n\n`;
-      }
-
-      markdown += '---\n\n';
-    }
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: markdown,
-        },
-      ],
-    };
-  }
-
-  // Code generation methods (same as stdio server)
-  private generateCurlExample(endpoint: EndpointData): string {
-    const method = endpoint.method.toLowerCase();
-    let curl = `curl -X ${endpoint.method} "${endpoint.path}"`;
-    
-    if (endpoint.parameters?.some(p => p.in === 'header')) {
-      curl += ` \\\n  -H "Content-Type: application/json"`;
-    }
-    
-    if (endpoint.requestBody && (method === 'post' || method === 'put' || method === 'patch')) {
-      curl += ` \\\n  -d '{"example": "data"}'`;
-    }
-    
-    return curl;
-  }
-
-  private generateJavaScriptExample(endpoint: EndpointData): string {
-    const hasBody = endpoint.requestBody && ['post', 'put', 'patch'].includes(endpoint.method.toLowerCase());
-    
-    return `const response = await fetch('${endpoint.path}', {
-  method: '${endpoint.method}',
-  headers: {
-    'Content-Type': 'application/json',
-  },${hasBody ? `
-  body: JSON.stringify({
-    // Add your request data here
-  }),` : ''}
-});
-
-const data = await response.json();
-console.log(data);`;
-  }
-
-  private generatePythonExample(endpoint: EndpointData): string {
-    const hasBody = endpoint.requestBody && ['post', 'put', 'patch'].includes(endpoint.method.toLowerCase());
-    
-    return `import requests
-
-url = "${endpoint.path}"
-headers = {"Content-Type": "application/json"}
-${hasBody ? `
-data = {
-    # Add your request data here
-}
-
-response = requests.${endpoint.method.toLowerCase()}(url, headers=headers, json=data)` : `
-response = requests.${endpoint.method.toLowerCase()}(url, headers=headers)`}
-print(response.json())`;
-  }
-
-  private generateTypeScriptExample(endpoint: EndpointData): string {
-    const hasBody = endpoint.requestBody && ['post', 'put', 'patch'].includes(endpoint.method.toLowerCase());
-    
-    return `interface ApiResponse {
-  // Define your response type here
-}
-
-${hasBody ? `interface RequestData {
-  // Define your request data type here
-}
-
-` : ''}const response = await fetch('${endpoint.path}', {
-  method: '${endpoint.method}',
-  headers: {
-    'Content-Type': 'application/json',
-  },${hasBody ? `
-  body: JSON.stringify({
-    // Add your request data here
-  } as RequestData),` : ''}
-});
-
-const data: ApiResponse = await response.json();
-console.log(data);`;
-  }
-
-  public start() {
-    this.app.listen(this.port, () => {
-      // Server started silently
+  private broadcastSpecUpdate(source: 'sync' | 'tool', name?: string) {
+    if (!this.handlers.currentSpec) return;
+
+    const payload = JSON.stringify({
+      type: 'spec_updated',
+      source,
+      name: name || this.handlers.currentSpec.info?.title || 'OpenAPI Spec',
+      spec: this.handlers.currentSpec,
+      endpoints: this.handlers.currentEndpoints
+    });
+
+    this.sseClients.forEach((client) => {
+      client.write(`data: ${payload}\n\n`);
     });
   }
-}
 
-// Start the server
-const port = process.env.PORT ? parseInt(process.env.PORT) : 3001;
-const server = new OpenAPIExplorerHTTPServer(port);
-server.start();
+  public start(): HttpServer {
+    const server = this.app.listen(this.port, () => {
+      const addr = server.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : this.port;
+      console.log(`OpenAPI Explorer HTTP server listening on port ${boundPort}`);
+    });
+
+    server.on('error', (error) => {
+      console.error('HTTP server error:', error);
+      process.exit(1);
+    });
+
+    this.httpServer = server;
+    return server;
+  }
+
+  // Gracefully shut down the HTTP listener and any open MCP transports.
+  // Primarily used by tests to release the ephemeral port.
+  public async stop(): Promise<void> {
+    for (const transport of Object.values(this.transports)) {
+      try {
+        await transport.close();
+      } catch {
+        // ignore individual transport close errors during shutdown
+      }
+    }
+    this.transports = {};
+
+    if (this.httpServer) {
+      const server = this.httpServer;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      this.httpServer = null;
+    }
+  }
+
+  // Expose the bound port (useful when constructed with port 0 in tests).
+  public getPort(): number {
+    const addr = this.httpServer?.address();
+    return addr && typeof addr === 'object' ? addr.port : this.port;
+  }
+}

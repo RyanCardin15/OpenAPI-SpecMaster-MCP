@@ -19,14 +19,16 @@ For remote access or use cases requiring an HTTP interface, you can start the se
 npx @ryancardin/openapi-spec-master-mcp@latest http
 ```
 
+The HTTP server exposes **all 16 tools** — both through a modern MCP **Streamable HTTP** transport at `/mcp` and through the legacy REST helper routes used by the web app and VS Code extension.
+
 ## ⚙️ Configuration ⚙️
 
 You can configure the server using command-line arguments and environment variables:
 
 -   **Transport (Command-Line Argument)**:
     -   (default): Starts the server with `stdio` transport.
-    -   `http`: Starts an HTTP server.
--   **`PORT` (Environment Variable)**: Set the port for the HTTP server (defaults to `3001`).
+    -   `http [port]`: Starts an HTTP server. An optional positional port argument takes precedence over the `PORT` env var.
+-   **`PORT` (Environment Variable)**: Set the port for the HTTP server (defaults to `3001`). Ignored if a port is passed as the second CLI argument.
 
 ### Examples
 
@@ -42,7 +44,54 @@ npx @ryancardin/openapi-spec-master-mcp@latest http
 
 **Running with a specific port for HTTP:**
 ```bash
+# via positional argument
+node dist/index.js http 8080
+
+# or via environment variable
 PORT=8080 npx @ryancardin/openapi-spec-master-mcp@latest http
+```
+
+## 🌐 HTTP Transport & the Streamable `/mcp` Endpoint 🌐
+
+When started in `http` mode the server mounts the SDK's **Streamable HTTP** transport at `/mcp`, so any modern MCP client can connect over HTTP with full protocol support (initialize, `tools/list`, `tools/call`, server→client streaming and session teardown):
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/mcp` | Initialize a session and send JSON-RPC requests. The response carries an `Mcp-Session-Id` header. |
+| `GET` | `/mcp` | Open the server→client SSE stream for an established session (`Mcp-Session-Id` header required). |
+| `DELETE` | `/mcp` | Terminate a session. |
+
+Sessions are stateful: the first `initialize` POST mints a session id (returned via the `Mcp-Session-Id` header) which subsequent requests reuse. Every session shares the **same** in-memory spec state as the legacy REST routes — a spec loaded via `POST /api/sync` (or the `load_openapi_spec` tool) is immediately visible to Streamable HTTP clients and vice-versa, and tool-driven spec loads still broadcast over the `GET /mcp/stream` SSE channel.
+
+### Connecting a modern MCP client
+
+```ts
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+const transport = new StreamableHTTPClientTransport(new URL('http://localhost:3001/mcp'));
+const client = new Client({ name: 'my-client', version: '1.0.0' });
+await client.connect(transport);
+
+const { tools } = await client.listTools();          // all 16 tools
+await client.callTool({ name: 'get_api_overview', arguments: {} });
+
+await transport.close();
+```
+
+### Legacy REST helper routes
+
+These remain available for the web app and VS Code extension:
+
+`GET /health` · `POST /mcp/tools/list` · `POST /mcp/tools/call` · `POST /mcp/execute` · `GET /mcp/stream` (SSE spec updates) · `POST /api/sync` · `POST /api/proxy` · `GET /api/info` · `GET /api/endpoints` · `GET /docs`
+
+## 🧪 Testing 🧪
+
+The project ships with a [Vitest](https://vitest.dev/) suite covering the OpenAPI parser, all 16 tool handlers, and the HTTP server (including a real Streamable HTTP client handshake):
+
+```bash
+npm run build   # type-check + compile to dist/
+npm test        # vitest run
 ```
 
 ## 🛠️ Tools 🛠️

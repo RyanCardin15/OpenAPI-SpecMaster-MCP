@@ -31,11 +31,6 @@ export class OpenAPIParser {
     return this.spec;
   }
 
-  async parseFromFile(file: File): Promise<OpenAPISpec> {
-    const content = await file.text();
-    return this.parseFromText(content);
-  }
-
   async parseFromUrl(url: string): Promise<OpenAPISpec> {
     try {
       const response = await fetch(url, {
@@ -428,10 +423,22 @@ export class OpenAPIParser {
 
   private extractResponses(responses: any): { [key: string]: Response } {
     const result: { [key: string]: Response } = {};
-    
-    Object.entries(responses).forEach(([code, response]) => {
-      if ((response as any).$ref) {
-        // Handle reference
+    const componentResponses = this.spec?.components?.responses || {};
+
+    Object.entries(responses).forEach(([code, response]: [string, any]) => {
+      if (response.$ref && typeof response.$ref === 'string') {
+        // Resolve reference to component response if available
+        const refPath = response.$ref as string;
+        const match = refPath.match(/^#\/components\/responses\/(.+)$/);
+        if (match) {
+          const respName = match[1];
+          const compResp = componentResponses[respName];
+          if (compResp && !(compResp as any).$ref) {
+            result[code] = compResp as Response;
+            return;
+          }
+        }
+        // Fallback to reference itself
         result[code] = response as Response;
       } else {
         result[code] = response as Response;
