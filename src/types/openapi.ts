@@ -1,16 +1,20 @@
 export interface OpenAPISpec {
   openapi: string;
+  jsonSchemaDialect?: string;
   info: Info;
   servers?: Server[];
   paths: Paths;
+  webhooks?: { [name: string]: PathItem | Reference };
   components?: Components;
   security?: SecurityRequirement[];
   tags?: Tag[];
   externalDocs?: ExternalDocumentation;
+  [extension: `x-${string}`]: unknown;
 }
 
 export interface Info {
   title: string;
+  summary?: string;
   description?: string;
   termsOfService?: string;
   contact?: Contact;
@@ -26,6 +30,7 @@ export interface Contact {
 
 export interface License {
   name: string;
+  identifier?: string;
   url?: string;
 }
 
@@ -87,7 +92,7 @@ export interface Parameter {
   explode?: boolean;
   allowReserved?: boolean;
   schema?: Schema | Reference;
-  example?: any;
+  example?: unknown;
   examples?: { [key: string]: Example | Reference };
 }
 
@@ -110,18 +115,19 @@ export interface Response {
 
 export interface MediaType {
   schema?: Schema | Reference;
-  example?: any;
+  example?: unknown;
   examples?: { [key: string]: Example | Reference };
   encoding?: { [key: string]: Encoding };
 }
 
 export interface Schema {
+  $ref?: string;
   title?: string;
   multipleOf?: number;
   maximum?: number;
-  exclusiveMaximum?: boolean;
+  exclusiveMaximum?: boolean | number;
   minimum?: number;
-  exclusiveMinimum?: boolean;
+  exclusiveMinimum?: boolean | number;
   maxLength?: number;
   minLength?: number;
   pattern?: string;
@@ -131,36 +137,41 @@ export interface Schema {
   maxProperties?: number;
   minProperties?: number;
   required?: string[];
-  enum?: any[];
-  type?: string;
+  enum?: unknown[];
+  const?: unknown;
+  type?: string | string[];
   allOf?: (Schema | Reference)[];
   oneOf?: (Schema | Reference)[];
   anyOf?: (Schema | Reference)[];
   not?: Schema | Reference;
   items?: Schema | Reference;
+  prefixItems?: (Schema | Reference)[];
   properties?: { [key: string]: Schema | Reference };
   additionalProperties?: boolean | Schema | Reference;
   description?: string;
   format?: string;
-  default?: any;
+  default?: unknown;
   nullable?: boolean;
   discriminator?: Discriminator;
   readOnly?: boolean;
   writeOnly?: boolean;
   xml?: XML;
   externalDocs?: ExternalDocumentation;
-  example?: any;
+  example?: unknown;
+  examples?: unknown[];
   deprecated?: boolean;
 }
 
 export interface Reference {
   $ref: string;
+  summary?: string;
+  description?: string;
 }
 
 export interface Example {
   summary?: string;
   description?: string;
-  value?: any;
+  value?: unknown;
   externalValue?: string;
 }
 
@@ -173,7 +184,7 @@ export interface Header {
   explode?: boolean;
   allowReserved?: boolean;
   schema?: Schema | Reference;
-  example?: any;
+  example?: unknown;
   examples?: { [key: string]: Example | Reference };
 }
 
@@ -198,6 +209,7 @@ export interface Components {
   securitySchemes?: { [key: string]: SecurityScheme | Reference };
   links?: { [key: string]: Link | Reference };
   callbacks?: { [key: string]: Callback | Reference };
+  pathItems?: { [key: string]: PathItem | Reference };
 }
 
 export interface SecurityScheme {
@@ -232,8 +244,8 @@ export interface SecurityRequirement {
 export interface Link {
   operationRef?: string;
   operationId?: string;
-  parameters?: { [key: string]: any };
-  requestBody?: any;
+  parameters?: { [key: string]: unknown };
+  requestBody?: unknown;
   description?: string;
   server?: Server;
 }
@@ -263,10 +275,24 @@ export interface Encoding {
   allowReserved?: boolean;
 }
 
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'OPTIONS' | 'HEAD' | 'TRACE';
+
+export const HTTP_METHODS_LOWER = [
+  'get',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'options',
+  'head',
+  'trace',
+] as const;
+
 export interface EndpointData {
   id: string;
   path: string;
   method: string;
+  operationId?: string;
   operation: Operation;
   tags: string[];
   summary?: string;
@@ -278,52 +304,65 @@ export interface EndpointData {
   businessContext?: string;
   aiSuggestions?: string[];
   complexity?: 'low' | 'medium' | 'high';
+  /** Raw operation-level security (undefined = inherits global security, [] = explicitly public). */
   security?: SecurityRequirement[];
+  /** Effective security after inheriting root spec.security (empty array = unauthenticated/public). */
+  effectiveSecurity: SecurityRequirement[];
+  /** True when operation explicitly opted out of global security via `security: []`. */
+  securityOptOut?: boolean;
   pathSegments?: string[];
   hasPathParams?: boolean;
   hasQueryParams?: boolean;
   hasRequestBody?: boolean;
   responseTypes?: string[];
   estimatedResponseTime?: 'fast' | 'medium' | 'slow';
-}
-
-export interface FilterState {
-  methods: string[];
-  tags: string[];
-  statusCodes: string[];
-  deprecated: boolean | null;
-  search: string;
-  complexity: string[];
-  security: string[];
-  pathPattern: string;
-  hasParameters: boolean | null;
-  hasRequestBody: boolean | null;
-  responseTime: string[];
-}
-
-export interface GroupingState {
-  groupBy: 'none' | 'tag' | 'method' | 'path' | 'complexity' | 'security';
-  sortBy: 'path' | 'method' | 'summary' | 'complexity' | 'responseTime';
-  sortOrder: 'asc' | 'desc';
-}
-
-export interface ViewState {
-  layout: 'list' | 'grid' | 'compact' | 'table';
-  showDetails: boolean;
-  showBusinessContext: boolean;
-  showAISuggestions: boolean;
-  showCodeExamples: boolean;
-  density: 'comfortable' | 'compact' | 'spacious';
+  /** Direct + transitive component schema names referenced by this endpoint. */
+  referencedSchemas?: string[];
 }
 
 export interface AnalyticsData {
   totalEndpoints: number;
+  totalSchemas: number;
+  totalWebhooks: number;
   methodDistribution: { [method: string]: number };
   tagDistribution: { [tag: string]: number };
   complexityDistribution: { [complexity: string]: number };
   deprecatedCount: number;
   securitySchemes: string[];
+  securedEndpointCount: number;
+  unsecuredEndpointCount: number;
   averageParametersPerEndpoint: number;
   pathPatterns: string[];
   responseCodeDistribution: { [code: string]: number };
+}
+
+export type DiagnosticSeverity = 'error' | 'warning' | 'info';
+
+export interface Diagnostic {
+  ruleId: string;
+  category: 'security' | 'performance' | 'design' | 'documentation' | 'structure';
+  severity: DiagnosticSeverity;
+  message: string;
+  pointer: string;
+  endpoint?: string;
+  suggestion?: string;
+}
+
+export type SyncSource = 'vscode' | 'webapp' | 'mcp' | 'cli' | 'watch' | 'sync' | 'tool' | 'server';
+
+export interface SpecMetadata {
+  specId: string;
+  name: string;
+  title: string;
+  version: string;
+  openapiVersion: string;
+  specHash: string;
+  revision: number;
+  source: SyncSource;
+  sourcePath?: string;
+  clientId?: string;
+  loadedAt: string;
+  endpointsCount: number;
+  schemasCount: number;
+  parseTimeMs: number;
 }

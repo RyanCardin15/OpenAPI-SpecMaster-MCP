@@ -1,21 +1,48 @@
 {
   "name": "@ryancardin/openapi-spec-master-mcp",
-  "version": "1.2.0",
-  "description": "MCP server for OpenAPI-Spec-Master",
+  "version": "2.0.0",
+  "description": "High-performance OpenAPI 2.0/3.0/3.1 MCP server with Streamable HTTP, stdio, live sync, diffing, linting, codegen, resources, and prompts",
   "type": "module",
   "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./dist/mcp/server.js",
+    "./http-server": "./dist/mcp/http-server.js",
+    "./tool-handlers": "./dist/mcp/tool-handlers.js"
+  },
   "bin": {
     "openapi-spec-master-mcp": "dist/index.js"
   },
   "files": [
     "dist",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "!dist/**/.DS_Store"
+  ],
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "keywords": [
+    "openapi",
+    "swagger",
+    "mcp",
+    "model-context-protocol",
+    "api",
+    "spec-master",
+    "streamable-http",
+    "codegen",
+    "linter",
+    "diff"
   ],
   "scripts": {
-    "build": "tsc",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run clean && tsc && node -e \"require('node:fs').chmodSync('dist/index.js', 0o755)\"",
     "start": "node dist/index.js",
+    "start:http": "node dist/index.js http",
     "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run build && npm test",
     "prepublishOnly": "npm run build"
   },
   "author": {
@@ -26,22 +53,24 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/RyanCardin15/OpenAPI-Spec-Master-MCP.git"
+    "url": "git+https://github.com/RyanCardin15/OpenAPI-SpecMaster-MCP.git"
+  },
+  "homepage": "https://github.com/RyanCardin15/OpenAPI-SpecMaster-MCP#readme",
+  "bugs": {
+    "url": "https://github.com/RyanCardin15/OpenAPI-SpecMaster-MCP/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "cors": "^2.8.5",
     "express": "^4.18.2",
-    "js-yaml": "^4.1.0"
+    "js-yaml": "^4.1.0",
+    "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.13",
     "@types/express": "^4.17.17",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^20.0.0",
-    "@types/supertest": "^7.2.0",
-    "supertest": "^7.2.2",
-    "ts-node": "^10.9.0",
     "typescript": "^5.5.3",
     "vitest": "^4.1.9"
   }

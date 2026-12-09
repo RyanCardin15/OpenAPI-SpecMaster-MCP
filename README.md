@@ -1,125 +1,193 @@
-# 🚀 OpenAPI Spec Master MCP Server 🚀
+# OpenAPI Spec Master MCP Server (`v2.0.0`)
 
-[![Open in Cursor](https://cursor.sh/assets/images/badge.svg)](https://cursor.sh/gh/RyanCardin15/OpenAPI-Spec-Master-MCP)
+High-performance, security-hardened **Model Context Protocol (MCP)** server for **OpenAPI 2.0 (Swagger), 3.0.x, and 3.1.x** specifications — built for AI coding agents, the [Spec Master Web App](https://www.spexplorer.org), and the Spec Master VS Code Extension.
 
-Welcome to the **OpenAPI Spec Master MCP Server**! This server provides a powerful set of tools to work with your OpenAPI specifications, all accessible through the Model Context Protocol (MCP).
+## Highlights
 
-## ⚡ Quick Start ⚡
+- **Full OpenAPI 2.0 / 3.0 / 3.1 Engine**: Atomic JSON/YAML parser, complete Swagger 2.0 → 3.0 normalizer, OpenAPI 3.1 (`webhooks`, type arrays, `const`, `$ref` siblings, numeric `exclusiveMin/Max`), and cycle-safe RFC 6901 `$ref` resolution.
+- **Precomputed `SpecIndex` Performance**: Parses and indexes a 500-endpoint / 250-schema spec in **~14ms** with sub-millisecond cached analytics, O(1) endpoint/`operationId` lookups, weighted full-text search, and precomputed schema dependency/reachability graphs.
+- **20 MCP Tools + 5 Resources + 3 Resource Templates + 4 Prompts + Autocomplete**: Includes breaking-change diffing (`diff_specs`), Spectral-style linting (`validate_api_design`), one-shot AI context bundling (`get_endpoint_bundle`), single-schema inspection (`get_schema_details`), valid TypeScript + Zod codegen, and multi-spec workspace management (`list_specs`).
+- **Dual Transports**: Clean `stdio` transport and stateful **Streamable HTTP** (`/mcp`) + **Live Sync v2** REST/SSE bridge (`/api/sync`, `/api/spec`, `/api/focus`, `/mcp/stream`, `/api/proxy`).
+- **Hot-Reload File Watching**: Preload any local OpenAPI file with `--spec ./openapi.yaml --watch` to auto-reindex and push live updates to connected AI clients, Web App, and VS Code.
+- **Production Security**: Dual loopback binding (`127.0.0.1` + `::1`, never `0.0.0.0` unless explicit), DNS-rebinding `Host` guard, Origin/CORS allowlist, DNS-pinned SSRF protection (cloud metadata always blocked), path-traversal jail (`--root`), safe regex guard, session TTL/cap, and rate limiting.
 
-Get up and running in a flash with `npx`:
+---
 
-```bash
-npx @ryancardin/openapi-spec-master-mcp@latest
-```
+## Quick Start
 
-This command fires up the MCP server using the **STDIO** transport by default. This is ideal for local development and integration with tools that use standard input/output.
-
-For remote access or use cases requiring an HTTP interface, you can start the server in HTTP mode:
-```bash
-npx @ryancardin/openapi-spec-master-mcp@latest http
-```
-
-The HTTP server exposes **all 16 tools** — both through a modern MCP **Streamable HTTP** transport at `/mcp` and through the legacy REST helper routes used by the web app and VS Code extension.
-
-## ⚙️ Configuration ⚙️
-
-You can configure the server using command-line arguments and environment variables:
-
--   **Transport (Command-Line Argument)**:
-    -   (default): Starts the server with `stdio` transport.
-    -   `http [port]`: Starts an HTTP server. An optional positional port argument takes precedence over the `PORT` env var.
--   **`PORT` (Environment Variable)**: Set the port for the HTTP server (defaults to `3001`). Ignored if a port is passed as the second CLI argument.
-
-### Examples
-
-**Running with STDIO (default):**
-```bash
-npx @ryancardin/openapi-spec-master-mcp@latest
-```
-
-**Running with HTTP:**
-```bash
-npx @ryancardin/openapi-spec-master-mcp@latest http
-```
-
-**Running with a specific port for HTTP:**
-```bash
-# via positional argument
-node dist/index.js http 8080
-
-# or via environment variable
-PORT=8080 npx @ryancardin/openapi-spec-master-mcp@latest http
-```
-
-## 🌐 HTTP Transport & the Streamable `/mcp` Endpoint 🌐
-
-When started in `http` mode the server mounts the SDK's **Streamable HTTP** transport at `/mcp`, so any modern MCP client can connect over HTTP with full protocol support (initialize, `tools/list`, `tools/call`, server→client streaming and session teardown):
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/mcp` | Initialize a session and send JSON-RPC requests. The response carries an `Mcp-Session-Id` header. |
-| `GET` | `/mcp` | Open the server→client SSE stream for an established session (`Mcp-Session-Id` header required). |
-| `DELETE` | `/mcp` | Terminate a session. |
-
-Sessions are stateful: the first `initialize` POST mints a session id (returned via the `Mcp-Session-Id` header) which subsequent requests reuse. Every session shares the **same** in-memory spec state as the legacy REST routes — a spec loaded via `POST /api/sync` (or the `load_openapi_spec` tool) is immediately visible to Streamable HTTP clients and vice-versa, and tool-driven spec loads still broadcast over the `GET /mcp/stream` SSE channel.
-
-### Connecting a modern MCP client
-
-```ts
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-
-const transport = new StreamableHTTPClientTransport(new URL('http://localhost:3001/mcp'));
-const client = new Client({ name: 'my-client', version: '1.0.0' });
-await client.connect(transport);
-
-const { tools } = await client.listTools();          // all 16 tools
-await client.callTool({ name: 'get_api_overview', arguments: {} });
-
-await transport.close();
-```
-
-### Legacy REST helper routes
-
-These remain available for the web app and VS Code extension:
-
-`GET /health` · `POST /mcp/tools/list` · `POST /mcp/tools/call` · `POST /mcp/execute` · `GET /mcp/stream` (SSE spec updates) · `POST /api/sync` · `POST /api/proxy` · `GET /api/info` · `GET /api/endpoints` · `GET /docs`
-
-## 🧪 Testing 🧪
-
-The project ships with a [Vitest](https://vitest.dev/) suite covering the OpenAPI parser, all 16 tool handlers, and the HTTP server (including a real Streamable HTTP client handshake):
+### Start the Local HTTP + Live Sync Server (Recommended for VS Code + Web App + AI Clients)
 
 ```bash
-npm run build   # type-check + compile to dist/
-npm test        # vitest run
+npx -y @ryancardin/openapi-spec-master-mcp@latest http
 ```
 
-## 🛠️ Tools 🛠️
+With a preloaded local OpenAPI spec and live hot-reload:
 
-This server exposes a rich set of tools for deep interaction with OpenAPI specifications. Once the server is running, your AI assistant can leverage the following capabilities:
+```bash
+npx -y @ryancardin/openapi-spec-master-mcp@latest http --spec ./openapi.yaml --watch
+```
 
-| Tool Name | Description |
+### Run in Standalone STDIO Mode
+
+```bash
+npx -y @ryancardin/openapi-spec-master-mcp@latest
+```
+
+---
+
+## Connect Your AI Client (Canonical `spec-master` Config)
+
+All Spec Master surfaces use the server key **`spec-master`** and default Streamable HTTP endpoint **`http://localhost:3001/mcp`**.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http spec-master http://localhost:3001/mcp
+```
+
+### Cursor / Windsurf (`mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "spec-master": {
+      "url": "http://localhost:3001/mcp"
+    }
+  }
+}
+```
+
+### VS Code Copilot Agent Mode (`.vscode/mcp.json`)
+
+```json
+{
+  "servers": {
+    "spec-master": {
+      "type": "http",
+      "url": "http://localhost:3001/mcp"
+    }
+  }
+}
+```
+
+### Claude Desktop
+
+**Option A — Shared Live HTTP Server (via `mcp-remote`):**
+
+```json
+{
+  "mcpServers": {
+    "spec-master": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://localhost:3001/mcp"]
+    }
+  }
+}
+```
+
+**Option B — Standalone STDIO:**
+
+```json
+{
+  "mcpServers": {
+    "spec-master": {
+      "command": "npx",
+      "args": ["-y", "@ryancardin/openapi-spec-master-mcp@latest"]
+    }
+  }
+}
+```
+
+---
+
+## CLI Options
+
+```
+openapi-spec-master-mcp [stdio] [options]
+openapi-spec-master-mcp http [port] [options]
+
+Options:
+  -p, --port <port>        HTTP port (default: 3001, or PORT env var)
+  --host <host>            Bind host (default: localhost -> 127.0.0.1 + ::1; never 0.0.0.0 unless explicit)
+  -s, --spec <path|url>    Preload an OpenAPI 2.0/3.0/3.1 spec on startup
+  -w, --watch              Watch local --spec file for hot-reload changes
+  --root <dir>             Restrict file loading to a specific directory
+  --allow-origin <origin>  Add allowed CORS origin (repeatable or comma-separated)
+  --allow-private-network  Allow proxying / fetching RFC1918 private LAN targets
+  -v, --version            Show version
+  -h, --help               Show help
+```
+
+---
+
+## MCP Capabilities
+
+### 20 Tools
+
+| Tool | Description |
 | --- | --- |
-| `load_openapi_spec` | Load and parse an OpenAPI specification from text, URL, or file content. |
-| `get_api_overview` | Get a comprehensive overview of the loaded API including basic info, statistics, and analytics. |
-| `search_endpoints` | Search and filter API endpoints with advanced criteria. |
-| `get_endpoint_details` | Get detailed information about a specific endpoint. |
-| `generate_code_examples`| Generate code examples for specific endpoints in various languages. |
-| `get_api_analytics` | Get comprehensive analytics and insights about the API. |
-| `validate_api_design` | Analyze the API design and provide recommendations for improvements. |
-| `export_documentation` | Export API documentation in various formats. |
-| `search_request_body_properties` | Deep search through request body schemas to find specific properties, types, or patterns. |
-| `generate_typescript_types` | Generate TypeScript interfaces and types from OpenAPI schemas. |
-| `find_schema_dependencies` | Trace and analyze schema references and dependencies throughout the API. |
-| `validate_request_examples` | Validate that request/response examples match their schemas. |
-| `extract_auth_patterns` | Analyze and extract authentication and authorization patterns across the API. |
-| `generate_mock_data` | Generate realistic mock data based on OpenAPI schemas. |
-| `find_unused_schemas` | Identify schemas that are defined but never referenced in the API. |
-| `analyze_schema_evolution` | Analyze how schemas might evolve and suggest versioning strategies. |
+| `load_openapi_spec` | Load OpenAPI 2.0/3.0/3.1 from `text`, `file` (with optional `watch`), or `url` into the multi-spec store. |
+| `get_api_overview` | Precomputed overview: metadata, servers, endpoint/schema/webhook counts, security coverage, distributions. |
+| `search_endpoints` | Weighted ranked search across paths, `operationId`, summaries, tags, params & schemas with pagination & `compact` mode. |
+| `get_endpoint_details` | Full resolved endpoint contract (by `method`+`path` or `operationId`): parameters, requestBody/response schemas, auth, servers. |
+| `get_endpoint_bundle` | **New** — One-shot AI coding bundle: contract + TypeScript (+ optional Zod) types + runnable snippet + sample payloads. |
+| `get_schema_details` | **New** — Inspect a single component schema: dereferenced structure, dependencies, dependents, endpoints, TS type & mock. |
+| `diff_specs` | **New** — Breaking vs. non-breaking diff between two specs with semantic version bump (`major`/`minor`/`patch`/`none`). |
+| `list_specs` | **New** — List loaded specs, switch the active `specId`, or remove a spec. |
+| `generate_code_examples` | Schema-aware examples with real server URL, auth headers, params & generated payload (`curl`, `javascript`, `typescript`, `python`, `go`, `httpie`). |
+| `generate_typescript_types` | Valid TypeScript interfaces/types (`export type` for enums/unions/intersections), `nullable`, optional **Zod** schemas & `class-validator` decorators. |
+| `validate_api_design` | Spectral-style OpenAPI linter (broken `$ref`s, duplicate `operationId`s, path params, security, pagination, docs) with 0–100 quality score. |
+| `validate_request_examples` | Full JSON Schema validator for request, response, and parameter `example` & `examples` maps. |
+| `search_request_body_properties` | Cycle-safe deep property search across request (and optional response) schemas with safe regex & pagination. |
+| `find_schema_dependencies` | O(1) dependency graph lookup: transitive dependencies, dependents, cycles, and referencing endpoints. |
+| `find_unused_schemas` | Accurate transitive reachability analysis starting strictly from `paths` and `webhooks`. |
+| `extract_auth_patterns` | Security schemes, global-to-operation inheritance, explicit `security: []` opt-outs, and OAuth2 scope usage/gaps. |
+| `generate_mock_data` | Cycle-safe realistic mock data with optional deterministic `seed` for schemas or endpoint request/response payloads. |
+| `analyze_schema_evolution` | Extensibility, blast radius, breaking-change risk, and versioning strategy recommendations. |
+| `get_api_analytics` | Precomputed distributions and API health metrics. |
+| `export_documentation` | Export `markdown`, `json`, or `summary` docs with tag filtering and pagination. |
 
-### Example Workflow
-1.  Use `load_openapi_spec` with the content of your OpenAPI file.
-2.  Use `search_endpoints` to find endpoints related to "users".
-3.  Use `get_endpoint_details` on a specific user endpoint.
-4.  Use `generate_code_examples` to get a Python snippet for that endpoint.
+### Resources & Resource Templates
 
+- `openapi://spec/overview` — Active spec metadata, servers, tags & analytics
+- `openapi://spec/endpoints` — Compact catalog of all endpoints
+- `openapi://spec/schemas` — Component schemas catalog with usage counts
+- `openapi://spec/security` — Auth patterns & OAuth2 scope analysis
+- `openapi://spec/raw` — Full parsed OpenAPI JSON document
+- `openapi://spec/endpoints/{operationId}` — Resolved endpoint details (with autocomplete)
+- `openapi://spec/schemas/{schemaName}` — Dereferenced schema & dependency info (with autocomplete)
+- `openapi://spec/tags/{tag}` — Endpoints grouped by tag (with autocomplete)
+
+### Prompts
+
+- `implement-endpoint-client` — Generate a typed client function and unit test for an endpoint
+- `api-security-audit` — Prioritized security review from live auth & linter data
+- `review-breaking-changes` — Breaking change review & migration guide between two loaded specs
+- `design-review` — Holistic OpenAPI design review with concrete patches
+
+---
+
+## HTTP & Live Sync v2 Protocol (`http` mode)
+
+| Method & Path | Purpose |
+| --- | --- |
+| `POST` / `GET` / `DELETE` `/mcp` | Stateful MCP Streamable HTTP transport (`Mcp-Session-Id`, 30m idle TTL, 100-session cap) |
+| `GET /health` | Protocol v2 health, version, `specHash`, `revision`, counts, active sessions & capabilities |
+| `POST /api/sync` | Synchronize an OpenAPI spec (15MB cap, deduplicated by `specHash`, echo-safe via `clientId`) |
+| `GET /api/spec` | Fetch current active spec + extracted endpoints (`?specId=` optional) |
+| `POST /api/focus` | Broadcast `focus_endpoint` event across connected SSE clients |
+| `GET /mcp/stream` | SSE stream (`retry: 3000`, `id:`, 25s `ping`, `spec_updated`, `focus_endpoint`, `?summary=1`) |
+| `POST /api/proxy` | SSRF-hardened CORS proxy for local/remote API testing (10MB cap, 30s timeout, 5 redirects) |
+| `GET /api/info` · `GET /api/endpoints` · `GET /docs` | Info, ranked paginated endpoint search, and full server catalog |
+| `POST /mcp/tools/list` · `POST /mcp/tools/call` · `POST /mcp/execute` | Legacy REST tool helper routes |
+
+---
+
+## Development & Verification
+
+```bash
+npm run typecheck   # tsc --noEmit (strict + noUnusedLocals/Parameters)
+npm run build       # clean + tsc + executable bin permissions
+npm test            # Vitest suite (120+ tests incl. stdio, Streamable HTTP, security & 500-endpoint benchmark)
+npm run check       # typecheck + build + test
+```

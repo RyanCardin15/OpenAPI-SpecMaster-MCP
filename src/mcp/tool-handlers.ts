@@ -1,24 +1,67 @@
 import { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import { EndpointData, OpenAPISpec, Schema } from '../types/openapi.js';
 import { OpenAPIParser } from '../utils/openapi-parser.js';
-import { generateAnalytics } from '../utils/analytics.js';
-import { EndpointData, OpenAPISpec } from '../types/openapi.js';
+import { SpecIndex } from '../core/spec-index.js';
+import { LoadedSpecEntry, LoadSpecOptions, LoadSpecResult, SpecStore, SpecStoreOptions } from '../core/spec-store.js';
+import { isReference, normalizeSchemaTypes } from '../core/ref-resolver.js';
+import { compileSafeRegex } from '../security/http-guard.js';
+import { validateApiSpec, ValidationFocus } from '../analysis/validator.js';
+import { validateSpecExamples } from '../analysis/example-validator.js';
+import { diffSpecs } from '../analysis/diff.js';
+import {
+  CodeExampleLanguage,
+  generateCodeExample,
+  generateMockValue,
+  generateTypeScriptTypes,
+  resolveBaseUrl,
+  schemaToTypeScriptInline,
+} from '../analysis/codegen.js';
+import { analyzeAuthPatterns } from '../analysis/auth.js';
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
 export const toolDefinitions: Tool[] = [
   {
     name: 'load_openapi_spec',
-    description: 'Load and parse an OpenAPI specification from text, URL, or file content',
+    description:
+      'Load and parse an OpenAPI 2.0/3.0/3.1 specification from JSON/YAML text, a local file path, or a URL into the multi-spec store.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         source: {
           type: 'string',
-          description: 'The source of the OpenAPI spec (text content, URL, or file content)',
+          description: 'OpenAPI spec content (JSON/YAML), local file path (when sourceType="file"), or HTTP(S) URL (when sourceType="url")',
         },
         sourceType: {
           type: 'string',
-          enum: ['text', 'url'],
-          description: 'Type of source: text (JSON/YAML content) or url',
+          enum: ['text', 'url', 'file'],
+          description: 'Type of source: text (JSON/YAML content), file (local file path), or url',
           default: 'text',
+        },
+        specId: {
+          type: 'string',
+          description: 'Optional identifier to store multiple specs side-by-side (default: "default")',
+        },
+        name: {
+          type: 'string',
+          description: 'Optional display name for the loaded spec',
+        },
+        watch: {
+          type: 'boolean',
+          description: 'When sourceType="file", watch the file for hot-reload changes',
+          default: false,
         },
       },
       required: ['source'],
@@ -26,449 +69,519 @@ export const toolDefinitions: Tool[] = [
   },
   {
     name: 'get_api_overview',
-    description: 'Get a comprehensive overview of the loaded API including basic info, statistics, and analytics',
+    description: 'Get a concise, precomputed overview of the loaded API including metadata, servers, endpoint/schema counts, security coverage, and method/tag distributions.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
+      },
     },
   },
   {
     name: 'search_endpoints',
-    description: 'Search and filter API endpoints with advanced criteria',
+    description: 'Ranked full-text and filtered search across endpoints (searches paths, operationIds, summaries, descriptions, tags, parameter names, and referenced schemas) with pagination.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        query: {
-          type: 'string',
-          description: 'Search query for endpoint paths, summaries, or descriptions',
-        },
-        methods: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Filter by HTTP methods (GET, POST, PUT, DELETE, etc.)',
-        },
-        tags: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Filter by endpoint tags',
-        },
-        complexity: {
-          type: 'array',
-          items: { type: 'string', enum: ['low', 'medium', 'high'] },
-          description: 'Filter by endpoint complexity level',
-        },
-        deprecated: {
-          type: 'boolean',
-          description: 'Filter by deprecation status',
-        },
-        hasParameters: {
-          type: 'boolean',
-          description: 'Filter endpoints that have parameters',
-        },
-        hasRequestBody: {
-          type: 'boolean',
-          description: 'Filter endpoints that require a request body',
-        },
+        query: { type: 'string', description: 'Search query (matches path, operationId, summary, description, tags, parameters, schemas)' },
+        methods: { type: 'array', items: { type: 'string' }, description: 'Filter by HTTP methods (GET, POST, PUT, DELETE, PATCH, etc.)' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Filter by endpoint tags' },
+        complexity: { type: 'array', items: { type: 'string', enum: ['low', 'medium', 'high'] }, description: 'Filter by endpoint complexity' },
+        deprecated: { type: 'boolean', description: 'Filter by deprecation status' },
+        hasParameters: { type: 'boolean', description: 'Filter endpoints that have parameters' },
+        hasRequestBody: { type: 'boolean', description: 'Filter endpoints that have a request body' },
+        security: { type: 'array', items: { type: 'string' }, description: 'Filter by effective security scheme name' },
+        limit: { type: 'number', description: 'Maximum results to return (1-200, default 20)', default: 20 },
+        offset: { type: 'number', description: 'Pagination offset (default 0)', default: 0 },
+        compact: { type: 'boolean', description: 'Return compact one-line-per-endpoint output to save tokens', default: false },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'get_endpoint_details',
-    description: 'Get detailed information about a specific endpoint',
+    description: 'Get complete resolved details for an endpoint by method+path or operationId, including parameters, request body schema, response schemas/headers, effective security, and servers.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        method: {
-          type: 'string',
-          description: 'HTTP method (GET, POST, etc.)',
-        },
-        path: {
-          type: 'string',
-          description: 'Endpoint path',
-        },
+        method: { type: 'string', description: 'HTTP method (GET, POST, etc.). Required unless operationId is supplied.' },
+        path: { type: 'string', description: 'Endpoint path (e.g. "/pets/{petId}"). Required unless operationId is supplied.' },
+        operationId: { type: 'string', description: 'Alternative lookup by operationId' },
+        resolveRefs: { type: 'boolean', description: 'Dereference $ref schemas inline (cycle-safe)', default: true },
+        maxDepth: { type: 'number', description: 'Max $ref dereference depth (1-10, default 4)', default: 4 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
-      required: ['method', 'path'],
     },
   },
   {
     name: 'generate_code_examples',
-    description: 'Generate code examples for specific endpoints in various languages',
+    description: 'Generate runnable, schema-aware code examples for an endpoint with resolved server URL, path/query/header parameters, auth headers, and realistic JSON payload.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        method: {
-          type: 'string',
-          description: 'HTTP method',
-        },
-        path: {
-          type: 'string',
-          description: 'Endpoint path',
-        },
+        method: { type: 'string', description: 'HTTP method' },
+        path: { type: 'string', description: 'Endpoint path' },
+        operationId: { type: 'string', description: 'Alternative lookup by operationId' },
         language: {
           type: 'string',
-          enum: ['curl', 'javascript', 'python', 'typescript'],
-          description: 'Programming language for the example',
+          enum: ['curl', 'javascript', 'python', 'typescript', 'go', 'httpie'],
+          description: 'Target language',
           default: 'curl',
         },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
-      required: ['method', 'path'],
     },
   },
   {
     name: 'get_api_analytics',
-    description: 'Get comprehensive analytics and insights about the API',
+    description: 'Get precomputed analytics, distributions, security coverage, and complexity insights for the loaded API.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        includeDistributions: {
-          type: 'boolean',
-          description: 'Include method, tag, and complexity distributions',
-          default: true,
-        },
+        includeDistributions: { type: 'boolean', description: 'Include method, tag, status code, and complexity distributions', default: true },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'validate_api_design',
-    description: 'Analyze the API design and provide recommendations for improvements',
+    description: 'Run a Spectral-style OpenAPI linter checking structural integrity (broken $refs, duplicate operationIds, path params), security, documentation, design, and performance with a 0-100 quality score.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
         focus: {
           type: 'string',
-          enum: ['security', 'performance', 'design', 'documentation', 'all'],
-          description: 'Focus area for validation',
+          enum: ['security', 'performance', 'design', 'documentation', 'structure', 'all'],
+          description: 'Validation rule category focus',
           default: 'all',
         },
+        format: {
+          type: 'string',
+          enum: ['markdown', 'json'],
+          description: 'Output format',
+          default: 'markdown',
+        },
+        limit: { type: 'number', description: 'Max diagnostics to display (default 50)', default: 50 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'export_documentation',
-    description: 'Export API documentation in various formats',
+    description: 'Export API documentation in markdown, json, or compact summary format with optional tag filtering and pagination.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        format: {
-          type: 'string',
-          enum: ['markdown', 'json', 'summary'],
-          description: 'Export format',
-          default: 'markdown',
-        },
-        includeExamples: {
-          type: 'boolean',
-          description: 'Include code examples in export',
-          default: true,
-        },
-        includeAnalytics: {
-          type: 'boolean',
-          description: 'Include analytics in export',
-          default: false,
-        },
+        format: { type: 'string', enum: ['markdown', 'json', 'summary'], default: 'markdown' },
+        includeExamples: { type: 'boolean', default: true },
+        includeAnalytics: { type: 'boolean', default: false },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Filter exported endpoints by tag(s)' },
+        limit: { type: 'number', description: 'Max endpoints to include (default 100)', default: 100 },
+        offset: { type: 'number', description: 'Pagination offset (default 0)', default: 0 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'search_request_body_properties',
-    description: 'Deep search through request body schemas to find specific properties, types, or patterns',
+    description: 'Cycle-safe deep search through request body (and optionally response) schemas to find properties by name, type, regex pattern, or required flag.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        propertyName: {
-          type: 'string',
-          description: 'Name of the property to search for (supports partial matches)',
-        },
-        propertyType: {
-          type: 'string',
-          description: 'Type of property to search for (string, number, boolean, array, object)',
-        },
-        schemaPattern: {
-          type: 'string',
-          description: 'Regex pattern to match against schema descriptions or names',
-        },
-        required: {
-          type: 'boolean',
-          description: 'Filter by whether the property is required',
-        },
-        methods: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Limit search to specific HTTP methods',
-        },
+        propertyName: { type: 'string', description: 'Partial or exact property name to match (case-insensitive)' },
+        propertyType: { type: 'string', description: 'Property type (string, number, integer, boolean, array, object)' },
+        schemaPattern: { type: 'string', description: 'Safe regex pattern to match against property name or description' },
+        required: { type: 'boolean', description: 'Filter by required flag' },
+        methods: { type: 'array', items: { type: 'string' }, description: 'Filter by HTTP methods' },
+        includeResponses: { type: 'boolean', description: 'Also search response body schemas', default: false },
+        limit: { type: 'number', description: 'Max property matches to return (default 50)', default: 50 },
+        offset: { type: 'number', description: 'Pagination offset (default 0)', default: 0 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'generate_typescript_types',
-    description: 'Generate TypeScript interfaces and types from OpenAPI schemas',
+    description: 'Generate valid TypeScript interfaces/types (and optional Zod schemas or class-validator decorators) from OpenAPI 2.0/3.0/3.1 schemas.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        schemaName: {
-          type: 'string',
-          description: 'Specific schema name to generate types for (optional - generates all if not provided)',
-        },
-        includeRequestBodies: {
-          type: 'boolean',
-          description: 'Include request body types',
-          default: true,
-        },
-        includeResponses: {
-          type: 'boolean',
-          description: 'Include response types',
-          default: true,
-        },
-        exportFormat: {
-          type: 'string',
-          enum: ['individual', 'merged'],
-          description: 'Export as individual interfaces or merged into one file',
-          default: 'individual',
-        },
-        addValidation: {
-          type: 'boolean',
-          description: 'Add validation decorators (useful for class-validator)',
-          default: false,
-        },
+        schemaName: { type: 'string', description: 'Specific component schema name (omit for all schemas)' },
+        includeRequestBodies: { type: 'boolean', default: true },
+        includeResponses: { type: 'boolean', default: true },
+        exportFormat: { type: 'string', enum: ['individual', 'merged'], default: 'individual' },
+        addValidation: { type: 'boolean', description: 'Add class-validator decorators', default: false },
+        includeZod: { type: 'boolean', description: 'Also emit matching Zod runtime validation schemas', default: false },
+        limit: { type: 'number', description: 'Max type declarations to return (default 100)', default: 100 },
+        offset: { type: 'number', description: 'Pagination offset (default 0)', default: 0 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'find_schema_dependencies',
-    description: 'Trace and analyze schema references and dependencies throughout the API',
+    description: 'Trace schema dependency graph (dependencies, dependents, circular references, and referencing endpoints) in O(1) from the precomputed index.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        schemaName: {
-          type: 'string',
-          description: 'Schema to analyze dependencies for',
-        },
-        direction: {
-          type: 'string',
-          enum: ['dependencies', 'dependents', 'both'],
-          description: 'Find what this schema depends on, what depends on it, or both',
-          default: 'both',
-        },
-        depth: {
-          type: 'number',
-          description: 'Maximum depth of dependency traversal',
-          default: 5,
-        },
+        schemaName: { type: 'string', description: 'Component schema name to inspect' },
+        direction: { type: 'string', enum: ['dependencies', 'dependents', 'both'], default: 'both' },
+        depth: { type: 'number', description: 'Maximum traversal depth (default 5)', default: 5 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
       required: ['schemaName'],
     },
   },
   {
     name: 'validate_request_examples',
-    description: 'Validate that request/response examples match their schemas',
+    description: 'Validate request body, response body, and parameter examples (both `example` and `examples` maps) against their OpenAPI/JSON schemas.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        endpoint: {
-          type: 'string',
-          description: 'Specific endpoint to validate (method:path format, e.g., "POST:/users")',
-        },
-        strictMode: {
-          type: 'boolean',
-          description: 'Use strict validation (fail on additional properties)',
-          default: false,
-        },
+        endpoint: { type: 'string', description: 'Specific endpoint ("METHOD:/path" or "METHOD /path")' },
+        strictMode: { type: 'boolean', description: 'Fail on undeclared additional properties', default: false },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'extract_auth_patterns',
-    description: 'Analyze and extract authentication and authorization patterns across the API',
+    description: 'Analyze authentication schemes, global-to-operation security inheritance, explicit public opt-outs, and OAuth2 scope usage/gaps.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        includeEndpointMapping: {
-          type: 'boolean',
-          description: 'Include mapping of which endpoints use which auth methods',
-          default: true,
-        },
-        analyzeScopes: {
-          type: 'boolean',
-          description: 'Analyze OAuth scopes and permissions',
-          default: true,
-        },
+        includeEndpointMapping: { type: 'boolean', default: true },
+        analyzeScopes: { type: 'boolean', default: true },
+        limit: { type: 'number', description: 'Max endpoints in mapping (default 100)', default: 100 },
+        offset: { type: 'number', description: 'Pagination offset (default 0)', default: 0 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'generate_mock_data',
-    description: 'Generate realistic mock data based on OpenAPI schemas',
+    description: 'Generate cycle-safe realistic mock data for a component schema or endpoint request/response with optional deterministic seed.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        schemaName: {
-          type: 'string',
-          description: 'Schema to generate mock data for',
-        },
-        endpoint: {
-          type: 'string',
-          description: 'Generate mock data for specific endpoint (method:path format)',
-        },
-        count: {
-          type: 'number',
-          description: 'Number of mock items to generate',
-          default: 3,
-        },
-        realistic: {
-          type: 'boolean',
-          description: 'Generate realistic data based on field names and types',
-          default: true,
-        },
-        format: {
-          type: 'string',
-          enum: ['json', 'javascript', 'typescript'],
-          description: 'Output format for mock data',
-          default: 'json',
-        },
+        schemaName: { type: 'string', description: 'Component schema name' },
+        endpoint: { type: 'string', description: 'Endpoint in "METHOD:/path" format' },
+        target: { type: 'string', enum: ['request', 'response'], description: 'Generate for endpoint requestBody or response (default: request)', default: 'request' },
+        statusCode: { type: 'string', description: 'Response status code when target="response" (default: first 2xx)' },
+        count: { type: 'number', description: 'Number of mock items (1-50, default 3)', default: 3 },
+        realistic: { type: 'boolean', default: true },
+        seed: { type: 'number', description: 'Optional numeric PRNG seed for deterministic output' },
+        format: { type: 'string', enum: ['json', 'javascript', 'typescript'], default: 'json' },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'find_unused_schemas',
-    description: 'Identify schemas that are defined but never referenced in the API',
+    description: 'Identify component schemas that are unreachable from any path operation or webhook (accords with transitive reachability).',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        includeIndirectReferences: {
-          type: 'boolean',
-          description: 'Check for indirect references through other schemas',
-          default: true,
-        },
+        includeIndirectReferences: { type: 'boolean', default: true },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
       },
     },
   },
   {
     name: 'analyze_schema_evolution',
-    description: 'Analyze how schemas might evolve and suggest versioning strategies',
+    description: 'Assess schema extensibility, breaking-change risk, and versioning recommendations with pagination.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
-        schemaName: {
+        schemaName: { type: 'string', description: 'Specific schema name (omit to analyze all schemas)' },
+        suggestVersioning: { type: 'boolean', default: true },
+        limit: { type: 'number', description: 'Max schemas to return (default 50)', default: 50 },
+        offset: { type: 'number', description: 'Pagination offset (default 0)', default: 0 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
+      },
+    },
+  },
+  // --- 4 New High-Value v2.0 Tools ---
+  {
+    name: 'get_schema_details',
+    description: 'Inspect a single component schema with cycle-safe resolved structure, dependencies, dependents, referencing endpoints, TypeScript type, and sample mock JSON.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schemaName: { type: 'string', description: 'Component schema name' },
+        maxDepth: { type: 'number', description: 'Max $ref dereference depth (1-10, default 4)', default: 4 },
+        includeTypeScript: { type: 'boolean', default: true },
+        includeMock: { type: 'boolean', default: true },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
+      },
+      required: ['schemaName'],
+    },
+  },
+  {
+    name: 'get_endpoint_bundle',
+    description: 'One-shot AI coding agent bundle for an endpoint: returns resolved contract (base URL, auth, parameters, req/res schemas), TypeScript types (+ optional Zod), runnable code snippet, and sample request/response payloads in a single call.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        method: { type: 'string', description: 'HTTP method (or omit if using operationId)' },
+        path: { type: 'string', description: 'Endpoint path (or omit if using operationId)' },
+        operationId: { type: 'string', description: 'Alternative lookup by operationId' },
+        language: {
           type: 'string',
-          description: 'Schema to analyze for evolution patterns',
+          enum: ['curl', 'javascript', 'python', 'typescript', 'go', 'httpie'],
+          default: 'typescript',
         },
-        suggestVersioning: {
-          type: 'boolean',
-          description: 'Suggest versioning strategies',
-          default: true,
-        },
+        includeZod: { type: 'boolean', default: false },
+        maxDepth: { type: 'number', default: 4 },
+        specId: { type: 'string', description: 'Optional specId (defaults to active spec)' },
+      },
+    },
+  },
+  {
+    name: 'diff_specs',
+    description: 'Compare two OpenAPI specifications to detect breaking changes, non-breaking additions, and recommended semantic version bump (major/minor/patch/none).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        baseSpecId: { type: 'string', description: 'Base specId in store (defaults to active spec)' },
+        targetSpecId: { type: 'string', description: 'Target specId in store (if already loaded)' },
+        targetSource: { type: 'string', description: 'Alternative target spec text, file path, or URL to compare against base' },
+        targetSourceType: { type: 'string', enum: ['text', 'file', 'url'], default: 'text' },
+      },
+    },
+  },
+  {
+    name: 'list_specs',
+    description: 'Manage multiple loaded OpenAPI specifications: list all loaded specs, switch the active specId, or remove a spec.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'switch', 'remove'], default: 'list' },
+        specId: { type: 'string', description: 'Required when action is "switch" or "remove"' },
       },
     },
   },
 ];
 
-export interface ToolHandlerOptions {
-  onSpecLoaded?: (spec: OpenAPISpec, endpoints: EndpointData[]) => void;
+// Zod input schemas for runtime argument validation
+const LoadSpecArgsSchema = z.object({
+  source: z.string().min(1, 'source is required'),
+  sourceType: z.enum(['text', 'url', 'file']).default('text'),
+  specId: z.string().optional(),
+  name: z.string().optional(),
+  watch: z.boolean().default(false),
+});
+
+const SearchEndpointsArgsSchema = z.object({
+  query: z.string().optional(),
+  methods: z.array(z.string()).optional(),
+  tags: z.array(z.string()).optional(),
+  complexity: z.array(z.enum(['low', 'medium', 'high'])).optional(),
+  deprecated: z.boolean().optional(),
+  hasParameters: z.boolean().optional(),
+  hasRequestBody: z.boolean().optional(),
+  security: z.array(z.string()).optional(),
+  limit: z.number().int().min(1).max(200).default(20),
+  offset: z.number().int().min(0).default(0),
+  compact: z.boolean().default(false),
+  specId: z.string().optional(),
+});
+
+export interface ToolHandlerOptions extends SpecStoreOptions {
+  store?: SpecStore;
+  onSpecLoaded?: (spec: OpenAPISpec, endpoints: EndpointData[], entry: LoadedSpecEntry) => void;
 }
 
 export class OpenAPIToolHandlers {
-  public parser: OpenAPIParser;
-  public currentSpec: OpenAPISpec | null = null;
-  public currentEndpoints: EndpointData[] = [];
-  private onSpecLoaded?: (spec: OpenAPISpec, endpoints: EndpointData[]) => void;
+  public readonly store: SpecStore;
+  public readonly parser: OpenAPIParser;
+  private readonly onSpecLoaded?: (spec: OpenAPISpec, endpoints: EndpointData[], entry: LoadedSpecEntry) => void;
 
   constructor(options: ToolHandlerOptions = {}) {
+    this.store = options.store ?? new SpecStore(options);
     this.parser = new OpenAPIParser();
     this.onSpecLoaded = options.onSpecLoaded;
   }
 
-  // Parse a spec and update shared state without invoking the spec-loaded
-  // callback (used by the HTTP /api/sync endpoint which broadcasts itself).
-  async loadSpecFromText(content: string): Promise<OpenAPISpec> {
-    const spec = await this.parser.parseFromText(content);
-    this.currentSpec = spec;
-    this.currentEndpoints = this.parser.extractEndpoints();
-    return spec;
+  public get currentEntry(): LoadedSpecEntry | null {
+    return this.store.getActive();
   }
 
-  async callTool(name: string, args: any): Promise<any> {
+  public get currentIndex(): SpecIndex | null {
+    return this.store.getActive()?.index ?? null;
+  }
+
+  public get currentSpec(): OpenAPISpec | null {
+    return this.store.getActive()?.index.spec ?? null;
+  }
+
+  public get currentEndpoints(): EndpointData[] {
+    return this.store.getActive()?.index.endpoints ?? [];
+  }
+
+  /**
+   * Parse and load a spec directly into the shared store (used by HTTP `/api/sync`).
+   */
+  public async loadSpecFromText(content: string, options: LoadSpecOptions = {}): Promise<LoadSpecResult> {
+    return this.store.loadFromText(content, options);
+  }
+
+  private requireEntry(specId?: string): LoadedSpecEntry {
+    const entry = this.store.get(specId);
+    if (!entry) {
+      throw new Error(
+        specId
+          ? `Spec "${specId}" is not loaded. Use load_openapi_spec or list_specs.`
+          : 'No OpenAPI specification loaded. Please load a spec first using load_openapi_spec.'
+      );
+    }
+    return entry;
+  }
+
+  private resolveEndpoint(
+    index: SpecIndex,
+    args: { method?: string; path?: string; operationId?: string }
+  ): EndpointData {
+    if (args.operationId) {
+      const byOp = index.getEndpointByOperationId(args.operationId);
+      if (!byOp) {
+        throw new Error(`Endpoint with operationId "${args.operationId}" not found.`);
+      }
+      return byOp;
+    }
+    if (!args.method || !args.path) {
+      throw new Error('Provide either (method and path) or operationId.');
+    }
+    const ep = index.getEndpoint(args.method, args.path);
+    if (!ep) {
+      throw new Error(`Endpoint ${args.method.toUpperCase()} ${args.path} not found.`);
+    }
+    return ep;
+  }
+
+  private percentage(count: number, total: number): string {
+    return total > 0 ? ((count / total) * 100).toFixed(1) : '0.0';
+  }
+
+  public async callTool(name: string, rawArgs: unknown = {}): Promise<any> {
+    const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, any>;
+
     switch (name) {
       case 'load_openapi_spec':
         return await this.loadOpenAPISpec(args);
       case 'get_api_overview':
-        return await this.getAPIOverview();
+        return this.getAPIOverview(args);
       case 'search_endpoints':
-        return await this.searchEndpoints(args);
+        return this.searchEndpoints(args);
       case 'get_endpoint_details':
-        return await this.getEndpointDetails(args);
+        return this.getEndpointDetails(args);
       case 'generate_code_examples':
-        return await this.generateCodeExamples(args);
+        return this.generateCodeExamples(args);
       case 'get_api_analytics':
-        return await this.getAPIAnalytics(args);
+        return this.getAPIAnalytics(args);
       case 'validate_api_design':
-        return await this.validateAPIDesign(args);
+        return this.validateAPIDesign(args);
       case 'export_documentation':
-        return await this.exportDocumentation(args);
+        return this.exportDocumentation(args);
       case 'search_request_body_properties':
-        return await this.searchRequestBodyProperties(args);
+        return this.searchRequestBodyProperties(args);
       case 'generate_typescript_types':
-        return await this.generateTypeScriptTypes(args);
+        return this.generateTypeScriptTypesTool(args);
       case 'find_schema_dependencies':
-        return await this.findSchemaDependencies(args);
+        return this.findSchemaDependencies(args);
       case 'validate_request_examples':
-        return await this.validateRequestExamples(args);
+        return this.validateRequestExamples(args);
       case 'extract_auth_patterns':
-        return await this.extractAuthPatterns(args);
+        return this.extractAuthPatterns(args);
       case 'generate_mock_data':
-        return await this.generateMockData(args);
+        return this.generateMockData(args);
       case 'find_unused_schemas':
-        return await this.findUnusedSchemas(args);
+        return this.findUnusedSchemas(args);
       case 'analyze_schema_evolution':
-        return await this.analyzeSchemaEvolution(args);
+        return this.analyzeSchemaEvolution(args);
+      case 'get_schema_details':
+        return this.getSchemaDetails(args);
+      case 'get_endpoint_bundle':
+        return this.getEndpointBundle(args);
+      case 'diff_specs':
+        return await this.diffSpecsTool(args);
+      case 'list_specs':
+        return this.listSpecsTool(args);
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
   }
 
-  // Guarded percentage helper so empty specs never produce NaN
-  private percentage(count: number, total: number): string {
-    return total > 0 ? ((count / total) * 100).toFixed(1) : '0.0';
-  }
+  private async loadOpenAPISpec(rawArgs: Record<string, any>) {
+    const parsed = LoadSpecArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      throw new Error(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
+    }
 
-  private async loadOpenAPISpec(args: any) {
-    const { source, sourceType = 'text' } = args;
-
+    const { source, sourceType, specId, name, watch } = parsed.data;
     try {
-      let spec: OpenAPISpec;
-
+      let result: LoadSpecResult;
       if (sourceType === 'url') {
-        spec = await this.parser.parseFromUrl(source);
+        result = await this.store.loadFromUrl(source, { specId, name, source: 'mcp' });
+      } else if (sourceType === 'file') {
+        result = this.store.loadFromFile(source, { specId, name, source: 'mcp', watch });
       } else {
-        spec = await this.parser.parseFromText(source);
+        result = this.store.loadFromText(source, { specId, name, source: 'mcp' });
       }
 
-      this.currentSpec = spec;
-      this.currentEndpoints = this.parser.extractEndpoints();
-
-      if (this.onSpecLoaded) {
-        this.onSpecLoaded(this.currentSpec, this.currentEndpoints);
+      const { entry, status } = result;
+      if (this.onSpecLoaded && status === 'synced') {
+        this.onSpecLoaded(entry.index.spec, entry.index.endpoints, entry);
       }
 
-      const analytics = generateAnalytics(this.currentEndpoints);
+      const { metadata, index } = entry;
+      const analytics = index.analytics;
 
       return {
         content: [
           {
             type: 'text',
-            text: `✅ Successfully loaded OpenAPI specification!
+            text: `✅ Successfully loaded OpenAPI specification (${status})!
 
 **API Information:**
-- Title: ${spec.info.title}
-- Version: ${spec.info.version}
-- Description: ${spec.info.description || 'No description provided'}
-- OpenAPI Version: ${spec.openapi}
+- Spec ID: \`${metadata.specId}\` (revision ${metadata.revision}, hash \`${metadata.specHash}\`)
+- Title: ${metadata.title}
+- Version: ${metadata.version}
+- OpenAPI Version: ${metadata.openapiVersion}
+- Description: ${index.spec.info.description || 'No description provided'}
+- Indexed in: ${metadata.parseTimeMs}ms${watch && sourceType === 'file' ? ' (hot-reload watching active)' : ''}
 
 **Statistics:**
-- Total Endpoints: ${this.currentEndpoints.length}
-- HTTP Methods: ${Object.keys(analytics.methodDistribution).join(', ')}
-- Tags: ${Object.keys(analytics.tagDistribution).length}
-- Deprecated Endpoints: ${analytics.deprecatedCount}
-
-The API specification has been loaded and is ready for exploration. You can now use other tools to search endpoints, get analytics, generate code examples, and more!`,
+- Total Endpoints: ${analytics.totalEndpoints}
+- Component Schemas: ${analytics.totalSchemas}
+- Webhooks: ${analytics.totalWebhooks}
+- HTTP Methods: ${Object.keys(analytics.methodDistribution).join(', ') || 'None'}
+- Tags: ${index.tags.length}
+- Deprecated Endpoints: ${analytics.deprecatedCount}`,
           },
         ],
       };
@@ -477,120 +590,88 @@ The API specification has been loaded and is ready for exploration. You can now 
     }
   }
 
-  private async getAPIOverview() {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const analytics = generateAnalytics(this.currentEndpoints);
-    const tags = this.parser.getAllTags();
+  private getAPIOverview(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const { index, metadata } = entry;
+    const analytics = index.analytics;
+    const servers = index.spec.servers || [];
 
     return {
       content: [
         {
           type: 'text',
-          text: `# ${this.currentSpec.info.title} - API Overview
+          text: `# ${index.spec.info.title} - API Overview
 
 ## Basic Information
-- **Version:** ${this.currentSpec.info.version}
-- **OpenAPI Version:** ${this.currentSpec.openapi}
-- **Description:** ${this.currentSpec.info.description || 'No description provided'}
+- **Spec ID:** \`${metadata.specId}\` (rev ${metadata.revision}, hash \`${metadata.specHash}\`)
+- **Version:** ${index.spec.info.version}
+- **OpenAPI Version:** ${index.spec.openapi}
+- **Description:** ${index.spec.info.description || 'No description provided'}
+- **Servers:** ${servers.length > 0 ? servers.map((s) => `\`${s.url}\`${s.description ? ` (${s.description})` : ''}`).join(', ') : 'None declared'}
 
 ## Statistics
 - **Total Endpoints:** ${analytics.totalEndpoints}
+- **Component Schemas:** ${analytics.totalSchemas}
+- **Webhooks:** ${analytics.totalWebhooks}
 - **Deprecated Endpoints:** ${analytics.deprecatedCount} (${this.percentage(analytics.deprecatedCount, analytics.totalEndpoints)}%)
+- **Secured Endpoints:** ${analytics.securedEndpointCount}/${analytics.totalEndpoints} (${this.percentage(analytics.securedEndpointCount, analytics.totalEndpoints)}%)
 - **Average Parameters per Endpoint:** ${analytics.averageParametersPerEndpoint.toFixed(1)}
-- **Security Schemes:** ${analytics.securitySchemes.length}
+- **Security Schemes:** ${analytics.securitySchemes.length > 0 ? analytics.securitySchemes.join(', ') : 'None'}
 
 ## HTTP Methods Distribution
-${Object.entries(analytics.methodDistribution)
-  .map(([method, count]) => `- **${method}:** ${count} endpoints`)
-  .join('\n') || 'No endpoints defined'}
+${
+  Object.entries(analytics.methodDistribution)
+    .map(([method, count]) => `- **${method}:** ${count} endpoints`)
+    .join('\n') || 'No endpoints defined'
+}
 
-## Tags (${tags.length})
-${tags.length > 0 ? tags.map(tag => `- ${tag}`).join('\n') : 'No tags defined'}
+## Tags (${index.tags.length})
+${index.tags.length > 0 ? index.tags.map((tag) => `- ${tag} (${analytics.tagDistribution[tag] || 0})`).join('\n') : 'No tags defined'}
 
 ## Complexity Distribution
-${Object.entries(analytics.complexityDistribution)
-  .map(([complexity, count]) => `- **${complexity.charAt(0).toUpperCase() + complexity.slice(1)}:** ${count} endpoints`)
-  .join('\n') || 'No endpoints defined'}
+${
+  Object.entries(analytics.complexityDistribution)
+    .map(([complexity, count]) => `- **${complexity.charAt(0).toUpperCase() + complexity.slice(1)}:** ${count} endpoints`)
+    .join('\n') || 'No endpoints defined'
+}
 
 ## Top Response Codes
-${Object.entries(analytics.responseCodeDistribution)
-  .sort(([,a], [,b]) => (b as number) - (a as number))
-  .slice(0, 5)
-  .map(([code, count]) => `- **${code}:** ${count} endpoints`)
-  .join('\n') || 'No response codes defined'}`,
+${
+  Object.entries(analytics.responseCodeDistribution)
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, 8)
+    .map(([code, count]) => `- **${code}:** ${count} endpoints`)
+    .join('\n') || 'No response codes defined'
+}`,
         },
       ],
     };
   }
 
-  private async searchEndpoints(args: any) {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
+  private searchEndpoints(rawArgs: Record<string, any>) {
+    const parsed = SearchEndpointsArgsSchema.safeParse(rawArgs);
+    if (!parsed.success) {
+      throw new Error(`Invalid search parameters: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
     }
+    const opts = parsed.data;
+    const entry = this.requireEntry(opts.specId);
+    const result = entry.index.searchEndpoints(opts);
 
-    const {
-      query,
-      methods,
-      tags,
-      complexity,
-      deprecated,
-      hasParameters,
-      hasRequestBody,
-    } = args;
-
-    let filteredEndpoints = [...this.currentEndpoints];
-
-    // Apply filters
-    if (query) {
-      const searchTerm = query.toLowerCase();
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.path.toLowerCase().includes(searchTerm) ||
-        endpoint.summary?.toLowerCase().includes(searchTerm) ||
-        endpoint.description?.toLowerCase().includes(searchTerm) ||
-        endpoint.tags.some(tag => tag.toLowerCase().includes(searchTerm))
-      );
+    if (opts.compact) {
+      const lines = result.items.map(({ endpoint }) => {
+        const op = endpoint.operationId ? ` [${endpoint.operationId}]` : '';
+        const dep = endpoint.deprecated ? ' (DEPRECATED)' : '';
+        return `- \`${endpoint.method} ${endpoint.path}\`${op}${dep} — ${endpoint.summary || 'No summary'}`;
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Found **${result.total}** endpoints (showing ${result.items.length}, offset ${result.offset}${result.hasMore ? `, more available with offset=${result.offset + result.items.length}` : ''}):\n\n${lines.join('\n') || '_No matching endpoints._'}`,
+          },
+        ],
+      };
     }
-
-    if (methods && methods.length > 0) {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        methods.includes(endpoint.method)
-      );
-    }
-
-    if (tags && tags.length > 0) {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.tags.some(tag => tags.includes(tag))
-      );
-    }
-
-    if (complexity && complexity.length > 0) {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.complexity && complexity.includes(endpoint.complexity)
-      );
-    }
-
-    if (typeof deprecated === 'boolean') {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        endpoint.deprecated === deprecated
-      );
-    }
-
-    if (typeof hasParameters === 'boolean') {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        (endpoint.parameters.length > 0) === hasParameters
-      );
-    }
-
-    if (typeof hasRequestBody === 'boolean') {
-      filteredEndpoints = filteredEndpoints.filter(endpoint =>
-        !!endpoint.requestBody === hasRequestBody
-      );
-    }
-
-    const results = filteredEndpoints.slice(0, 20); // Limit results
 
     return {
       content: [
@@ -598,36 +679,112 @@ ${Object.entries(analytics.responseCodeDistribution)
           type: 'text',
           text: `# Search Results
 
-Found **${filteredEndpoints.length}** endpoints matching your criteria${filteredEndpoints.length > 20 ? ' (showing first 20)' : ''}:
+Found **${result.total}** endpoints matching your criteria (showing ${result.items.length}, offset ${result.offset}${result.hasMore ? `, next offset=${result.offset + result.items.length}` : ''}):
 
-${results.map(endpoint => `
-## ${endpoint.method} ${endpoint.path}
+${
+  result.items
+    .map(
+      ({ endpoint }) => `## ${endpoint.method} ${endpoint.path}${endpoint.operationId ? ` (\`${endpoint.operationId}\`)` : ''}
 - **Summary:** ${endpoint.summary || 'No summary'}
 - **Tags:** ${endpoint.tags.join(', ') || 'None'}
 - **Complexity:** ${endpoint.complexity || 'Unknown'}
 - **Parameters:** ${endpoint.parameters.length}
 - **Deprecated:** ${endpoint.deprecated ? 'Yes' : 'No'}
 - **Has Request Body:** ${endpoint.requestBody ? 'Yes' : 'No'}
-${endpoint.description ? `- **Description:** ${endpoint.description}` : ''}
-`).join('\n')}`,
+- **Auth:** ${endpoint.effectiveSecurity.length > 0 ? endpoint.effectiveSecurity.map((s) => Object.keys(s).join('+')).join(' | ') : 'None'}${endpoint.description ? `\n- **Description:** ${endpoint.description}` : ''}`
+    )
+    .join('\n\n') || '_No matching endpoints._'
+}`,
         },
       ],
     };
   }
 
-  private async getEndpointDetails(args: any) {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
+  private getEndpointDetails(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const index = entry.index;
+    const endpoint = this.resolveEndpoint(index, args);
+    const resolveRefs = args.resolveRefs !== false;
+    const maxDepth = Math.min(Math.max(Number(args.maxDepth ?? 4), 1), 10);
+
+    const baseUrl = resolveBaseUrl(index);
+
+    const paramsSection =
+      endpoint.parameters.length > 0
+        ? endpoint.parameters
+            .map((p) => {
+              const resolvedSchema = p.schema
+                ? isReference(p.schema)
+                  ? index.resolver.resolve<Schema>(p.schema)
+                  : p.schema
+                : undefined;
+              const { types, nullable } = normalizeSchemaTypes(resolvedSchema);
+              const typeLabel = types.length > 0 ? `${types.join(' | ')}${nullable ? ' | null' : ''}` : 'any';
+              const extras: string[] = [];
+              if (resolvedSchema?.format) extras.push(`format: ${resolvedSchema.format}`);
+              if (resolvedSchema?.enum) extras.push(`enum: [${resolvedSchema.enum.join(', ')}]`);
+              if (resolvedSchema?.default !== undefined) extras.push(`default: ${JSON.stringify(resolvedSchema.default)}`);
+              if (resolvedSchema?.minimum !== undefined) extras.push(`min: ${resolvedSchema.minimum}`);
+              if (resolvedSchema?.maximum !== undefined) extras.push(`max: ${resolvedSchema.maximum}`);
+              return `### \`${p.name}\` (${p.in}${p.required ? ', **required**' : ', optional'}${p.deprecated ? ', deprecated' : ''})
+- **Type:** \`${typeLabel}\`${extras.length > 0 ? ` (${extras.join(', ')})` : ''}
+- **Description:** ${p.description || 'No description'}`;
+            })
+            .join('\n\n')
+        : 'No parameters';
+
+    let reqBodySection = 'No request body required';
+    if (endpoint.requestBody) {
+      const parts: string[] = [];
+      parts.push(`- **Required:** ${endpoint.requestBody.required ? 'Yes' : 'No'}`);
+      if (endpoint.requestBody.description) {
+        parts.push(`- **Description:** ${endpoint.requestBody.description}`);
+      }
+      for (const [mt, media] of Object.entries(endpoint.requestBody.content || {})) {
+        const schemaObj = media.schema
+          ? resolveRefs
+            ? index.resolver.dereferenceSchema(media.schema, { maxDepth })
+            : media.schema
+          : undefined;
+        parts.push(
+          `### Media Type: \`${mt}\`\n\`\`\`json\n${JSON.stringify(schemaObj ?? {}, null, 2)}\n\`\`\``
+        );
+      }
+      reqBodySection = parts.join('\n\n');
     }
 
-    const { method, path } = args;
-    const endpoint = this.currentEndpoints.find(
-      ep => ep.method.toLowerCase() === method.toLowerCase() && ep.path === path
-    );
+    const responsesSection = Object.entries(endpoint.responses)
+      .map(([code, resp]) => {
+        const lines = [`### ${code} — ${resp.description || 'No description'}`];
+        if (resp.headers && Object.keys(resp.headers).length > 0) {
+          lines.push(`**Headers:** ${Object.keys(resp.headers).map((h) => `\`${h}\``).join(', ')}`);
+        }
+        if (resp.content) {
+          for (const [mt, media] of Object.entries(resp.content)) {
+            if (media.schema) {
+              const schemaObj = resolveRefs
+                ? index.resolver.dereferenceSchema(media.schema, { maxDepth })
+                : media.schema;
+              lines.push(`**${mt}:**\n\`\`\`json\n${JSON.stringify(schemaObj, null, 2)}\n\`\`\``);
+            }
+          }
+        }
+        return lines.join('\n');
+      })
+      .join('\n\n');
 
-    if (!endpoint) {
-      throw new Error(`Endpoint ${method} ${path} not found.`);
-    }
+    const authSummary =
+      endpoint.effectiveSecurity.length > 0
+        ? endpoint.effectiveSecurity
+            .map((req) =>
+              Object.entries(req)
+                .map(([k, scopes]) => (scopes.length > 0 ? `${k} (${scopes.join(', ')})` : k))
+                .join(' + ')
+            )
+            .join(' OR ')
+        : endpoint.securityOptOut
+          ? 'Public (explicitly opted out via security: [])'
+          : 'None';
 
     return {
       content: [
@@ -636,74 +793,43 @@ ${endpoint.description ? `- **Description:** ${endpoint.description}` : ''}
           text: `# ${endpoint.method} ${endpoint.path}
 
 ## Overview
+- **Full URL:** \`${baseUrl}${endpoint.path}\`
+- **Operation ID:** ${endpoint.operationId ? `\`${endpoint.operationId}\`` : 'None'}
 - **Summary:** ${endpoint.summary || 'No summary provided'}
 - **Description:** ${endpoint.description || 'No description provided'}
 - **Tags:** ${endpoint.tags.join(', ') || 'None'}
+- **Authentication:** ${authSummary}
 - **Deprecated:** ${endpoint.deprecated ? '⚠️ Yes' : '✅ No'}
 - **Complexity:** ${endpoint.complexity || 'Unknown'}
+- **Referenced Schemas:** ${endpoint.referencedSchemas?.length ? endpoint.referencedSchemas.map((s) => `\`${s}\``).join(', ') : 'None'}
 
 ## Parameters (${endpoint.parameters.length})
-${endpoint.parameters.length > 0 ?
-  endpoint.parameters.map(param => `
-### ${param.name} (${param.in})
-- **Type:** ${(param.schema && 'type' in param.schema) ? param.schema.type : 'Unknown'}
-- **Required:** ${param.required ? 'Yes' : 'No'}
-- **Description:** ${param.description || 'No description'}
-`).join('\n') : 'No parameters'}
+${paramsSection}
 
 ## Request Body
-${endpoint.requestBody ? 'This endpoint accepts a request body' : 'No request body required'}
+${reqBodySection}
 
 ## Responses
-${Object.entries(endpoint.responses).map(([code, response]) => `
-### ${code}
-${response.description}
-`).join('\n')}
+${responsesSection || 'No responses declared'}
 
 ## Business Context
-${endpoint.businessContext || 'No business context available'}
-
-## AI Suggestions
-${endpoint.aiSuggestions && endpoint.aiSuggestions.length > 0 ?
-  endpoint.aiSuggestions.map(suggestion => `- ${suggestion}`).join('\n') :
-  'No AI suggestions available'}`,
+${endpoint.businessContext || 'No business context available'}`,
         },
       ],
     };
   }
 
-  private async generateCodeExamples(args: any) {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
+  private generateCodeExamples(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const endpoint = this.resolveEndpoint(entry.index, args);
+    const language = (args.language || 'curl') as CodeExampleLanguage;
+    const supported: CodeExampleLanguage[] = ['curl', 'javascript', 'python', 'typescript', 'go', 'httpie'];
+    if (!supported.includes(language)) {
+      throw new Error(`Unsupported language "${language}". Supported: ${supported.join(', ')}`);
     }
 
-    const { method, path, language = 'curl' } = args;
-    const endpoint = this.currentEndpoints.find(
-      ep => ep.method.toLowerCase() === method.toLowerCase() && ep.path === path
-    );
-
-    if (!endpoint) {
-      throw new Error(`Endpoint ${method} ${path} not found.`);
-    }
-
-    let example = '';
-
-    switch (language) {
-      case 'curl':
-        example = this.generateCurlExample(endpoint);
-        break;
-      case 'javascript':
-        example = this.generateJavaScriptExample(endpoint);
-        break;
-      case 'python':
-        example = this.generatePythonExample(endpoint);
-        break;
-      case 'typescript':
-        example = this.generateTypeScriptExample(endpoint);
-        break;
-      default:
-        throw new Error(`Unsupported language: ${language}`);
-    }
+    const example = generateCodeExample(endpoint, entry.index, language);
+    const fence = language === 'curl' || language === 'httpie' ? 'bash' : language;
 
     return {
       content: [
@@ -713,210 +839,112 @@ ${endpoint.aiSuggestions && endpoint.aiSuggestions.length > 0 ?
 
 ## ${language.charAt(0).toUpperCase() + language.slice(1)} Example
 
-\`\`\`${language === 'typescript' ? 'typescript' : language}
+\`\`\`${fence}
 ${example}
 \`\`\`
 
-## Endpoint Details
+## Endpoint Summary
+- **Operation ID:** ${endpoint.operationId || 'None'}
 - **Summary:** ${endpoint.summary || 'No summary'}
 - **Parameters:** ${endpoint.parameters.length}
-- **Request Body:** ${endpoint.requestBody ? 'Required' : 'Not required'}`,
+- **Request Body:** ${endpoint.requestBody ? (endpoint.requestBody.required ? 'Required' : 'Optional') : 'None'}`,
         },
       ],
     };
   }
 
-  private generateCurlExample(endpoint: EndpointData): string {
-    const method = endpoint.method.toLowerCase();
-    let curl = `curl -X ${endpoint.method} "${endpoint.path}"`;
-
-    if (endpoint.parameters?.some(p => p.in === 'header')) {
-      curl += ` \\\n  -H "Content-Type: application/json"`;
-    }
-
-    if (endpoint.requestBody && (method === 'post' || method === 'put' || method === 'patch')) {
-      curl += ` \\\n  -d '{"example": "data"}'`;
-    }
-
-    return curl;
-  }
-
-  private generateJavaScriptExample(endpoint: EndpointData): string {
-    const hasBody = endpoint.requestBody && ['post', 'put', 'patch'].includes(endpoint.method.toLowerCase());
-
-    return `const response = await fetch('${endpoint.path}', {
-  method: '${endpoint.method}',
-  headers: {
-    'Content-Type': 'application/json',
-  },${hasBody ? `
-  body: JSON.stringify({
-    // Add your request data here
-  }),` : ''}
-});
-
-const data = await response.json();
-console.log(data);`;
-  }
-
-  private generatePythonExample(endpoint: EndpointData): string {
-    const hasBody = endpoint.requestBody && ['post', 'put', 'patch'].includes(endpoint.method.toLowerCase());
-
-    return `import requests
-
-url = "${endpoint.path}"
-headers = {"Content-Type": "application/json"}
-${hasBody ? `
-data = {
-    # Add your request data here
-}
-
-response = requests.${endpoint.method.toLowerCase()}(url, headers=headers, json=data)` : `
-response = requests.${endpoint.method.toLowerCase()}(url, headers=headers)`}
-print(response.json())`;
-  }
-
-  private generateTypeScriptExample(endpoint: EndpointData): string {
-    const hasBody = endpoint.requestBody && ['post', 'put', 'patch'].includes(endpoint.method.toLowerCase());
-
-    return `interface ApiResponse {
-  // Define your response type here
-}
-
-${hasBody ? `interface RequestData {
-  // Define your request data type here
-}
-
-` : ''}const response = await fetch('${endpoint.path}', {
-  method: '${endpoint.method}',
-  headers: {
-    'Content-Type': 'application/json',
-  },${hasBody ? `
-  body: JSON.stringify({
-    // Add your request data here
-  } as RequestData),` : ''}
-});
-
-const data: ApiResponse = await response.json();
-console.log(data);`;
-  }
-
-  private async getAPIAnalytics(args: any) {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
-    }
-
-    const { includeDistributions = true } = args;
-    const analytics = generateAnalytics(this.currentEndpoints);
+  private getAPIAnalytics(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const includeDistributions = args.includeDistributions !== false;
+    const analytics = entry.index.analytics;
 
     let result = `# API Analytics
 
 ## Overview Statistics
 - **Total Endpoints:** ${analytics.totalEndpoints}
+- **Component Schemas:** ${analytics.totalSchemas}
+- **Webhooks:** ${analytics.totalWebhooks}
 - **Deprecated Endpoints:** ${analytics.deprecatedCount} (${this.percentage(analytics.deprecatedCount, analytics.totalEndpoints)}%)
+- **Secured Endpoints:** ${analytics.securedEndpointCount}/${analytics.totalEndpoints} (${this.percentage(analytics.securedEndpointCount, analytics.totalEndpoints)}%)
 - **Average Parameters per Endpoint:** ${analytics.averageParametersPerEndpoint.toFixed(1)}
 - **Security Schemes:** ${analytics.securitySchemes.length}
 
 ## Security Analysis
-${analytics.securitySchemes.length > 0 ?
-  `**Security Schemes Used:** ${analytics.securitySchemes.join(', ')}` :
-  '⚠️ **No security schemes detected** - Consider adding authentication'}`;
+${
+  analytics.securitySchemes.length > 0
+    ? `**Security Schemes:** ${analytics.securitySchemes.join(', ')}`
+    : '⚠️ **No security schemes detected** - Consider adding authentication'
+}`;
 
     if (includeDistributions) {
       result += `
 
 ## Method Distribution
-${Object.entries(analytics.methodDistribution)
-  .sort(([,a], [,b]) => (b as number) - (a as number))
-  .map(([method, count]) => `- **${method}:** ${count} endpoints (${this.percentage(count as number, analytics.totalEndpoints)}%)`)
-  .join('\n')}
+${
+  Object.entries(analytics.methodDistribution)
+    .sort(([, a], [, b]) => b - a)
+    .map(([method, count]) => `- **${method}:** ${count} endpoints (${this.percentage(count, analytics.totalEndpoints)}%)`)
+    .join('\n') || 'None'
+}
 
 ## Complexity Distribution
-${Object.entries(analytics.complexityDistribution)
-  .map(([complexity, count]) => `- **${complexity.charAt(0).toUpperCase() + complexity.slice(1)}:** ${count} endpoints (${this.percentage(count as number, analytics.totalEndpoints)}%)`)
-  .join('\n')}
+${
+  Object.entries(analytics.complexityDistribution)
+    .map(([c, count]) => `- **${c.charAt(0).toUpperCase() + c.slice(1)}:** ${count} endpoints (${this.percentage(count, analytics.totalEndpoints)}%)`)
+    .join('\n') || 'None'
+}
 
 ## Response Code Distribution
-${Object.entries(analytics.responseCodeDistribution)
-  .sort(([,a], [,b]) => (b as number) - (a as number))
-  .slice(0, 10)
-  .map(([code, count]) => `- **${code}:** ${count} endpoints`)
-  .join('\n')}
+${
+  Object.entries(analytics.responseCodeDistribution)
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, 10)
+    .map(([code, count]) => `- **${code}:** ${count} endpoints`)
+    .join('\n') || 'None'
+}
 
 ## Tag Distribution (Top 10)
-${Object.entries(analytics.tagDistribution)
-  .sort(([,a], [,b]) => (b as number) - (a as number))
-  .slice(0, 10)
-  .map(([tag, count]) => `- **${tag}:** ${count} endpoints`)
-  .join('\n')}`;
+${
+  Object.entries(analytics.tagDistribution)
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, 10)
+    .map(([tag, count]) => `- **${tag}:** ${count} endpoints`)
+    .join('\n') || 'None'
+}`;
     }
 
-    return {
-      content: [
-        {
-          type: 'text',
-          text: result,
-        },
-      ],
-    };
+    return { content: [{ type: 'text', text: result }] };
   }
 
-  private async validateAPIDesign(args: any) {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
+  private validateAPIDesign(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const focus = (args.focus || 'all') as ValidationFocus;
+    const format = args.format || 'markdown';
+    const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 200);
+
+    const report = validateApiSpec(entry.index, focus);
+
+    if (format === 'json') {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                ...report,
+                diagnostics: report.diagnostics.slice(0, limit),
+                truncated: report.diagnostics.length > limit,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
     }
 
-    const { focus = 'all' } = args;
-    const analytics = generateAnalytics(this.currentEndpoints);
-    const recommendations: string[] = [];
-
-    // Security validation
-    if (focus === 'security' || focus === 'all') {
-      if (analytics.securitySchemes.length === 0) {
-        recommendations.push('🔒 **Security:** No security schemes detected. Consider adding authentication to protect your API.');
-      }
-
-      const unsecuredEndpoints = this.currentEndpoints.filter(ep => !ep.security || ep.security.length === 0);
-      if (unsecuredEndpoints.length > 0) {
-        recommendations.push(`🔒 **Security:** ${unsecuredEndpoints.length} endpoints have no security requirements. Review if this is intentional.`);
-      }
-    }
-
-    // Documentation validation
-    if (focus === 'documentation' || focus === 'all') {
-      const undocumentedEndpoints = this.currentEndpoints.filter(ep => !ep.summary && !ep.description);
-      if (undocumentedEndpoints.length > 0) {
-        recommendations.push(`📝 **Documentation:** ${undocumentedEndpoints.length} endpoints lack summaries or descriptions.`);
-      }
-
-      const untaggedEndpoints = this.currentEndpoints.filter(ep => ep.tags.length === 0);
-      if (untaggedEndpoints.length > 0) {
-        recommendations.push(`🏷️ **Organization:** ${untaggedEndpoints.length} endpoints have no tags for better organization.`);
-      }
-    }
-
-    // Design validation
-    if (focus === 'design' || focus === 'all') {
-      if (analytics.deprecatedCount > 0) {
-        recommendations.push(`⚠️ **Maintenance:** ${analytics.deprecatedCount} deprecated endpoints found. Consider migration strategy.`);
-      }
-
-      const highComplexityEndpoints = this.currentEndpoints.filter(ep => ep.complexity === 'high');
-      if (highComplexityEndpoints.length > analytics.totalEndpoints * 0.3) {
-        recommendations.push(`🔧 **Design:** High number of complex endpoints (${highComplexityEndpoints.length}). Consider simplifying API design.`);
-      }
-    }
-
-    // Performance validation
-    if (focus === 'performance' || focus === 'all') {
-      const slowEndpoints = this.currentEndpoints.filter(ep => ep.estimatedResponseTime === 'slow');
-      if (slowEndpoints.length > 0) {
-        recommendations.push(`⚡ **Performance:** ${slowEndpoints.length} endpoints estimated as slow. Consider optimization.`);
-      }
-    }
-
-    if (recommendations.length === 0) {
-      recommendations.push('✅ **Great job!** No major issues detected in your API design.');
-    }
+    const shown = report.diagnostics.slice(0, limit);
+    const sevIcon = (s: string) => (s === 'error' ? '❌' : s === 'warning' ? '⚠️' : 'ℹ️');
 
     return {
       content: [
@@ -924,437 +952,278 @@ ${Object.entries(analytics.tagDistribution)
           type: 'text',
           text: `# API Design Validation Report
 
-## Analysis Focus: ${focus.charAt(0).toUpperCase() + focus.slice(1)}
+- **Quality Score:** **${report.score}/100**
+- **Focus:** ${focus.charAt(0).toUpperCase() + focus.slice(1)}
+- **Findings:** ${report.summary.errors} errors, ${report.summary.warnings} warnings, ${report.summary.info} info
 
 ## Recommendations
-
-${recommendations.map(rec => rec).join('\n\n')}
+${
+  shown.length > 0
+    ? shown
+        .map(
+          (d) =>
+            `${sevIcon(d.severity)} **[${d.ruleId}]** (${d.category}) ${d.message}\n  - Pointer: \`${d.pointer}\`${d.suggestion ? `\n  - Fix: ${d.suggestion}` : ''}`
+        )
+        .join('\n\n')
+    : '✅ **Great job!** No issues detected for this focus area.'
+}${report.diagnostics.length > limit ? `\n\n_Showing ${limit} of ${report.diagnostics.length} findings._` : ''}
 
 ## Summary Statistics
-- **Total Endpoints:** ${analytics.totalEndpoints}
-- **Security Coverage:** ${this.percentage(this.currentEndpoints.filter(ep => ep.security && ep.security.length > 0).length, analytics.totalEndpoints)}%
-- **Documentation Coverage:** ${this.percentage(this.currentEndpoints.filter(ep => ep.summary || ep.description).length, analytics.totalEndpoints)}%
-- **Tag Coverage:** ${this.percentage(this.currentEndpoints.filter(ep => ep.tags.length > 0).length, analytics.totalEndpoints)}%`,
+- **Total Endpoints:** ${report.summary.totalEndpoints}
+- **Security Coverage:** ${report.summary.securityCoveragePct}%
+- **Documentation Coverage:** ${report.summary.documentationCoveragePct}%
+- **Tag Coverage:** ${report.summary.tagCoveragePct}%
+- **OperationId Coverage:** ${report.summary.operationIdCoveragePct}%`,
         },
       ],
     };
   }
 
-  private async exportDocumentation(args: any) {
-    if (!this.currentSpec) {
-      throw new Error('No OpenAPI specification loaded. Please load a spec first.');
+  private exportDocumentation(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const index = entry.index;
+    const format = args.format || 'markdown';
+    const includeExamples = args.includeExamples !== false;
+    const includeAnalytics = Boolean(args.includeAnalytics);
+    const limit = Math.min(Math.max(Number(args.limit ?? 100), 1), 500);
+    const offset = Math.max(Number(args.offset ?? 0), 0);
+
+    let endpoints = index.endpoints;
+    if (Array.isArray(args.tags) && args.tags.length > 0) {
+      const wanted = new Set(args.tags.map((t: string) => t.toLowerCase()));
+      endpoints = endpoints.filter((ep) => ep.tags.some((t) => wanted.has(t.toLowerCase())));
     }
 
-    const { format = 'markdown', includeExamples = true, includeAnalytics = false } = args;
+    const total = endpoints.length;
+    const slice = endpoints.slice(offset, offset + limit);
 
     if (format === 'summary') {
       return {
         content: [
           {
             type: 'text',
-            text: `# ${this.currentSpec.info.title} - API Summary
+            text: `# ${index.spec.info.title} - API Summary
 
-**Version:** ${this.currentSpec.info.version}
-**Total Endpoints:** ${this.currentEndpoints.length}
+**Version:** ${index.spec.info.version}
+**Total Endpoints:** ${total} (showing ${slice.length}, offset ${offset})
 
 ## Endpoints by Method
-${Object.entries(generateAnalytics(this.currentEndpoints).methodDistribution)
+${Object.entries(index.analytics.methodDistribution)
   .map(([method, count]) => `- ${method}: ${count}`)
   .join('\n')}
 
-## All Endpoints
-${this.currentEndpoints.map(ep => `- ${ep.method} ${ep.path}${ep.summary ? ` - ${ep.summary}` : ''}`).join('\n')}`,
+## Endpoints
+${slice.map((ep) => `- ${ep.method} ${ep.path}${ep.summary ? ` - ${ep.summary}` : ''}`).join('\n')}`,
           },
         ],
       };
     }
 
     if (format === 'json') {
-      const exportData = {
-        api: {
-          title: this.currentSpec.info.title,
-          version: this.currentSpec.info.version,
-          description: this.currentSpec.info.description,
-        },
-        endpoints: this.currentEndpoints.map(ep => ({
-          method: ep.method,
-          path: ep.path,
-          summary: ep.summary,
-          description: ep.description,
-          tags: ep.tags,
-          deprecated: ep.deprecated,
-          complexity: ep.complexity,
-          parameters: ep.parameters.length,
-          hasRequestBody: !!ep.requestBody,
-          responseCodes: Object.keys(ep.responses),
-        })),
-        ...(includeAnalytics && { analytics: generateAnalytics(this.currentEndpoints) }),
-      };
-
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify(exportData, null, 2),
+            text: JSON.stringify(
+              {
+                api: {
+                  title: index.spec.info.title,
+                  version: index.spec.info.version,
+                  openapi: index.spec.openapi,
+                  description: index.spec.info.description,
+                  servers: index.spec.servers,
+                },
+                pagination: { total, offset, limit, hasMore: offset + slice.length < total },
+                endpoints: slice.map((ep) => ({
+                  method: ep.method,
+                  path: ep.path,
+                  operationId: ep.operationId,
+                  summary: ep.summary,
+                  description: ep.description,
+                  tags: ep.tags,
+                  deprecated: ep.deprecated,
+                  complexity: ep.complexity,
+                  parameters: ep.parameters.length,
+                  hasRequestBody: ep.hasRequestBody,
+                  responseCodes: Object.keys(ep.responses),
+                })),
+                ...(includeAnalytics ? { analytics: index.analytics } : {}),
+              },
+              null,
+              2
+            ),
           },
         ],
       };
     }
 
-    // Markdown format (default)
-    let markdown = `# ${this.currentSpec.info.title}
+    let markdown = `# ${index.spec.info.title}
 
-**Version:** ${this.currentSpec.info.version}
-**OpenAPI Version:** ${this.currentSpec.openapi}
+**Version:** ${index.spec.info.version}
+**OpenAPI Version:** ${index.spec.openapi}
 
-${this.currentSpec.info.description ? `## Description\n${this.currentSpec.info.description}\n` : ''}
-
-## Endpoints (${this.currentEndpoints.length})
+${index.spec.info.description ? `## Description\n${index.spec.info.description}\n\n` : ''}## Endpoints (${slice.length} of ${total})
 
 `;
 
-    for (const endpoint of this.currentEndpoints) {
-      markdown += `### ${endpoint.method} ${endpoint.path}\n\n`;
-
-      if (endpoint.summary) {
-        markdown += `**Summary:** ${endpoint.summary}\n\n`;
-      }
-
-      if (endpoint.description) {
-        markdown += `**Description:** ${endpoint.description}\n\n`;
-      }
-
-      if (endpoint.tags.length > 0) {
-        markdown += `**Tags:** ${endpoint.tags.join(', ')}\n\n`;
-      }
-
-      if (endpoint.deprecated) {
-        markdown += `⚠️ **This endpoint is deprecated**\n\n`;
-      }
-
-      if (endpoint.parameters.length > 0) {
+    for (const ep of slice) {
+      markdown += `### ${ep.method} ${ep.path}\n\n`;
+      if (ep.summary) markdown += `**Summary:** ${ep.summary}\n\n`;
+      if (ep.description) markdown += `**Description:** ${ep.description}\n\n`;
+      if (ep.tags.length > 0) markdown += `**Tags:** ${ep.tags.join(', ')}\n\n`;
+      if (ep.deprecated) markdown += `⚠️ **This endpoint is deprecated**\n\n`;
+      if (ep.parameters.length > 0) {
         markdown += `**Parameters:**\n`;
-        endpoint.parameters.forEach(param => {
-          markdown += `- \`${param.name}\` (${param.in}) - ${param.description || 'No description'}\n`;
-        });
+        for (const p of ep.parameters) {
+          markdown += `- \`${p.name}\` (${p.in}${p.required ? ', required' : ''}) - ${p.description || 'No description'}\n`;
+        }
         markdown += '\n';
       }
-
       markdown += `**Responses:**\n`;
-      Object.entries(endpoint.responses).forEach(([code, response]) => {
-        markdown += `- \`${code}\` - ${response.description}\n`;
-      });
-      markdown += '\n';
-
-      if (includeExamples) {
-        markdown += `**Example:**\n\`\`\`bash\n${this.generateCurlExample(endpoint)}\n\`\`\`\n\n`;
+      for (const [code, resp] of Object.entries(ep.responses)) {
+        markdown += `- \`${code}\` - ${resp.description}\n`;
       }
-
+      markdown += '\n';
+      if (includeExamples) {
+        markdown += `**Example:**\n\`\`\`bash\n${generateCodeExample(ep, index, 'curl')}\n\`\`\`\n\n`;
+      }
       markdown += '---\n\n';
     }
 
     if (includeAnalytics) {
-      const analytics = generateAnalytics(this.currentEndpoints);
-      markdown += `## Analytics
+      const a = index.analytics;
+      markdown += `## Analytics\n\n- **Total Endpoints:** ${a.totalEndpoints}\n- **Schemas:** ${a.totalSchemas}\n- **Deprecated:** ${a.deprecatedCount}\n`;
+    }
 
-**Total Endpoints:** ${analytics.totalEndpoints}
-**Deprecated:** ${analytics.deprecatedCount}
-**Average Parameters:** ${analytics.averageParametersPerEndpoint.toFixed(1)}
+    return { content: [{ type: 'text', text: markdown }] };
+  }
 
-### Method Distribution
-${Object.entries(analytics.methodDistribution)
-  .map(([method, count]) => `- ${method}: ${count}`)
-  .join('\n')}
+  private searchRequestBodyProperties(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry) {
+      return {
+        content: [{ type: 'text', text: 'No OpenAPI specification loaded. Please load a spec first.' }],
+        isError: true,
+      };
+    }
 
-### Complexity Distribution
-${Object.entries(analytics.complexityDistribution)
-  .map(([complexity, count]) => `- ${complexity}: ${count}`)
-  .join('\n')}
-`;
+    const {
+      propertyName,
+      propertyType,
+      schemaPattern,
+      required,
+      methods,
+      includeResponses = false,
+    } = args;
+    const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 200);
+    const offset = Math.max(Number(args.offset ?? 0), 0);
+
+    let patternRegex: RegExp | null = null;
+    if (schemaPattern) {
+      patternRegex = compileSafeRegex(String(schemaPattern), 'i');
+    }
+
+    const methodSet = Array.isArray(methods) && methods.length > 0
+      ? new Set(methods.map((m: string) => m.toUpperCase()))
+      : null;
+
+    const allProps = entry.index.getIndexedProperties(Boolean(includeResponses));
+    const matched = allProps.filter((p) => {
+      if (methodSet && !methodSet.has(p.method.toUpperCase())) return false;
+      if (propertyName && !p.propertyName.toLowerCase().includes(String(propertyName).toLowerCase())) {
+        return false;
+      }
+      if (propertyType && p.propertyType !== propertyType) return false;
+      if (typeof required === 'boolean' && p.required !== required) return false;
+      if (patternRegex && !patternRegex.test(p.propertyName) && !patternRegex.test(p.description || '')) {
+        return false;
+      }
+      return true;
+    });
+
+    const page = matched.slice(offset, offset + limit);
+
+    // Group matches by endpoint+mediaType for clean readability
+    const grouped = new Map<string, { endpoint: string; location: string; statusCode?: string; mediaType: string; properties: any[] }>();
+    for (const prop of page) {
+      const key = `${prop.endpoint}|${prop.location}|${prop.statusCode || ''}|${prop.mediaType}`;
+      let grp = grouped.get(key);
+      if (!grp) {
+        grp = {
+          endpoint: prop.endpoint,
+          location: prop.location,
+          ...(prop.statusCode ? { statusCode: prop.statusCode } : {}),
+          mediaType: prop.mediaType,
+          properties: [],
+        };
+        grouped.set(key, grp);
+      }
+      grp.properties.push({
+        propertyName: prop.propertyName,
+        propertyType: prop.propertyType,
+        path: prop.propertyPath,
+        required: prop.required,
+        nullable: prop.nullable,
+        description: prop.description,
+        format: prop.format,
+        example: prop.example,
+        enum: prop.enum,
+      });
     }
 
     return {
       content: [
         {
           type: 'text',
-          text: markdown,
+          text: JSON.stringify(
+            {
+              searchCriteria: { propertyName, propertyType, schemaPattern, required, methods, includeResponses },
+              totalMatches: matched.length,
+              offset,
+              limit,
+              hasMore: offset + page.length < matched.length,
+              results: Array.from(grouped.values()),
+            },
+            null,
+            2
+          ),
         },
       ],
     };
   }
 
-  private async searchRequestBodyProperties(args: any) {
-    if (!this.currentSpec) {
+  private generateTypeScriptTypesTool(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification loaded. Please load a spec first.' }],
         isError: true,
       };
     }
 
-    const { propertyName, propertyType, schemaPattern, required, methods } = args;
-    const results: any[] = [];
-
-    // Helper function to search properties in a schema
-    const searchInSchema = (schema: any, path: string[] = []): any[] => {
-      const matches: any[] = [];
-
-      if (!schema || typeof schema !== 'object') return matches;
-
-      // Handle $ref
-      if (schema.$ref) {
-        const refName = schema.$ref.split('/').pop();
-        if (this.currentSpec?.components?.schemas?.[refName]) {
-          return searchInSchema(this.currentSpec.components.schemas[refName], [...path, refName]);
-        }
-        return matches;
-      }
-
-      // Search in properties
-      if (schema.properties) {
-        Object.entries(schema.properties).forEach(([propName, propSchema]: [string, any]) => {
-          const currentPath = [...path, propName];
-          const isRequired = schema.required?.includes(propName) || false;
-
-          // Check if this property matches our search criteria
-          let matches_criteria = true;
-
-          if (propertyName && !propName.toLowerCase().includes(propertyName.toLowerCase())) {
-            matches_criteria = false;
-          }
-
-          if (propertyType && propSchema.type !== propertyType) {
-            matches_criteria = false;
-          }
-
-          if (required !== undefined && isRequired !== required) {
-            matches_criteria = false;
-          }
-
-          if (schemaPattern) {
-            const regex = new RegExp(schemaPattern, 'i');
-            if (!regex.test(propSchema.description || '') && !regex.test(propName)) {
-              matches_criteria = false;
-            }
-          }
-
-          if (matches_criteria) {
-            matches.push({
-              propertyName: propName,
-              propertyType: propSchema.type || 'unknown',
-              path: currentPath.join('.'),
-              required: isRequired,
-              description: propSchema.description,
-              format: propSchema.format,
-              example: propSchema.example,
-              enum: propSchema.enum,
-              schema: propSchema
-            });
-          }
-
-          // Recursively search nested objects
-          if (propSchema.type === 'object' || propSchema.properties) {
-            matches.push(...searchInSchema(propSchema, currentPath));
-          }
-
-          // Search in array items
-          if (propSchema.type === 'array' && propSchema.items) {
-            matches.push(...searchInSchema(propSchema.items, [...currentPath, '[items]']));
-          }
-        });
-      }
-
-      // Search in oneOf, anyOf, allOf
-      ['oneOf', 'anyOf', 'allOf'].forEach(keyword => {
-        if (schema[keyword] && Array.isArray(schema[keyword])) {
-          schema[keyword].forEach((subSchema: any, index: number) => {
-            matches.push(...searchInSchema(subSchema, [...path, `${keyword}[${index}]`]));
-          });
-        }
-      });
-
-      return matches;
-    };
-
-    // Search through all endpoints with request bodies
-    this.currentEndpoints.forEach(endpoint => {
-      if (methods && !methods.includes(endpoint.method.toUpperCase())) {
-        return;
-      }
-
-      if (endpoint.requestBody?.content) {
-        Object.entries(endpoint.requestBody.content).forEach(([mediaType, content]: [string, any]) => {
-          if (content.schema) {
-            const properties = searchInSchema(content.schema);
-            if (properties.length > 0) {
-              results.push({
-                endpoint: `${endpoint.method.toUpperCase()} ${endpoint.path}`,
-                mediaType,
-                properties
-              });
-            }
-          }
-        });
-      }
+    const result = generateTypeScriptTypes(entry.index, {
+      schemaName: args.schemaName,
+      includeRequestBodies: args.includeRequestBodies ?? true,
+      includeResponses: args.includeResponses ?? true,
+      exportFormat: args.exportFormat ?? 'individual',
+      addValidation: Boolean(args.addValidation),
+      includeZod: Boolean(args.includeZod),
+      limit: args.limit,
+      offset: args.offset,
     });
 
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          searchCriteria: { propertyName, propertyType, schemaPattern, required, methods },
-          totalMatches: results.reduce((sum, r) => sum + r.properties.length, 0),
-          results
-        }, null, 2)
-      }],
-    };
-  }
-
-  private async generateTypeScriptTypes(args: any) {
-    if (!this.currentSpec) {
-      return {
-        content: [{ type: 'text', text: 'No OpenAPI specification loaded. Please load a spec first.' }],
-        isError: true,
-      };
-    }
-
-    const { schemaName, includeRequestBodies = true, includeResponses = true, exportFormat = 'individual', addValidation = false } = args;
-
-    const convertSchemaToTS = (schema: any, name: string, path: string[] = []): string => {
-      if (!schema) return 'any';
-
-      // Handle $ref
-      if (schema.$ref) {
-        const refName = schema.$ref.split('/').pop();
-        return refName || 'any';
-      }
-
-      // Handle basic types
-      if (schema.type) {
-        switch (schema.type) {
-          case 'string':
-            if (schema.enum) {
-              return schema.enum.map((v: string) => `'${v}'`).join(' | ');
-            }
-            return 'string';
-          case 'number':
-          case 'integer':
-            return 'number';
-          case 'boolean':
-            return 'boolean';
-          case 'array':
-            const itemType = schema.items ? convertSchemaToTS(schema.items, '', path) : 'any';
-            return `${itemType}[]`;
-          case 'object':
-            if (schema.properties) {
-              const props = Object.entries(schema.properties).map(([propName, propSchema]: [string, any]) => {
-                const isRequired = schema.required?.includes(propName);
-                const optional = isRequired ? '' : '?';
-                const validation = addValidation ? this.generateValidationDecorator(propSchema) : '';
-                const propType = convertSchemaToTS(propSchema, propName, [...path, propName]);
-                const description = propSchema.description ? `  /** ${propSchema.description} */\n  ` : '  ';
-                return `${description}${validation}${propName}${optional}: ${propType};`;
-              }).join('\n  ');
-              return `{\n  ${props}\n}`;
-            }
-            return 'Record<string, any>';
-        }
-      }
-
-      // Handle oneOf, anyOf, allOf
-      if (schema.oneOf) {
-        return schema.oneOf.map((s: any) => convertSchemaToTS(s, '', path)).join(' | ');
-      }
-      if (schema.anyOf) {
-        return schema.anyOf.map((s: any) => convertSchemaToTS(s, '', path)).join(' | ');
-      }
-      if (schema.allOf) {
-        return schema.allOf.map((s: any) => convertSchemaToTS(s, '', path)).join(' & ');
-      }
-
-      return 'any';
-    };
-
-    const interfaces: string[] = [];
-
-    // Generate types for components/schemas
-    if (this.currentSpec.components?.schemas) {
-      Object.entries(this.currentSpec.components.schemas).forEach(([name, schema]: [string, any]) => {
-        if (schemaName && name !== schemaName) return;
-
-        const tsType = convertSchemaToTS(schema, name);
-        const description = schema.description ? `/** ${schema.description} */\n` : '';
-        interfaces.push(`${description}export interface ${name} ${tsType}`);
-      });
-    }
-
-    // Generate types for request bodies
-    if (includeRequestBodies) {
-      this.currentEndpoints.forEach(endpoint => {
-        if (endpoint.requestBody?.content) {
-          Object.entries(endpoint.requestBody.content).forEach(([mediaType, content]: [string, any]) => {
-            if (content.schema && !content.schema.$ref) {
-              const typeName = `${endpoint.method.toUpperCase()}${endpoint.path.replace(/[^a-zA-Z0-9]/g, '')}Request`;
-              const tsType = convertSchemaToTS(content.schema, typeName);
-              interfaces.push(`export interface ${typeName} ${tsType}`);
-            }
-          });
-        }
-      });
-    }
-
-    // Generate types for responses
-    if (includeResponses) {
-      this.currentEndpoints.forEach(endpoint => {
-        Object.entries(endpoint.responses).forEach(([statusCode, response]: [string, any]) => {
-          if (response.content) {
-            Object.entries(response.content).forEach(([mediaType, content]: [string, any]) => {
-              if (content.schema && !content.schema.$ref) {
-                const typeName = `${endpoint.method.toUpperCase()}${endpoint.path.replace(/[^a-zA-Z0-9]/g, '')}Response${statusCode}`;
-                const tsType = convertSchemaToTS(content.schema, typeName);
-                interfaces.push(`export interface ${typeName} ${tsType}`);
-              }
-            });
-          }
-        });
-      });
-    }
-
-    const result = exportFormat === 'merged'
-      ? interfaces.join('\n\n')
-      : interfaces.map(iface => `// ${iface.split(' ')[2]}.ts\n${iface}`).join('\n\n');
+    const footer = result.hasMore
+      ? `\n\n// Showing ${result.returnedDeclarations} of ${result.totalDeclarations} declarations. Pass offset=${(args.offset ?? 0) + result.returnedDeclarations} for more.`
+      : '';
 
     return {
-      content: [{
-        type: 'text',
-        text: result
-      }],
+      content: [{ type: 'text', text: result.code + footer }],
     };
   }
 
-  private generateValidationDecorator(schema: any): string {
-    const decorators: string[] = [];
-
-    if (schema.type === 'string') {
-      if (schema.minLength) decorators.push(`@MinLength(${schema.minLength})`);
-      if (schema.maxLength) decorators.push(`@MaxLength(${schema.maxLength})`);
-      if (schema.pattern) decorators.push(`@Matches(/${schema.pattern}/)`);
-      if (schema.format === 'email') decorators.push('@IsEmail()');
-      if (schema.format === 'url') decorators.push('@IsUrl()');
-    }
-
-    if (schema.type === 'number' || schema.type === 'integer') {
-      if (schema.minimum) decorators.push(`@Min(${schema.minimum})`);
-      if (schema.maximum) decorators.push(`@Max(${schema.maximum})`);
-      if (schema.type === 'integer') decorators.push('@IsInt()');
-    }
-
-    if (schema.required) decorators.push('@IsNotEmpty()');
-
-    return decorators.length > 0 ? decorators.join('\n  ') + '\n  ' : '';
-  }
-
-  private async findSchemaDependencies(args: any) {
-    if (!this.currentSpec || !this.currentSpec.components?.schemas) {
+  private findSchemaDependencies(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry || entry.index.schemaNames.length === 0) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification or schemas loaded.' }],
         isError: true,
@@ -1362,468 +1231,118 @@ ${Object.entries(analytics.complexityDistribution)
     }
 
     const { schemaName, direction = 'both', depth = 5 } = args;
-    const schemas = this.currentSpec.components.schemas;
+    const index = entry.index;
 
-    if (!schemas[schemaName]) {
+    if (!schemaName || !index.getSchema(schemaName)) {
       return {
         content: [{ type: 'text', text: `Schema '${schemaName}' not found.` }],
         isError: true,
       };
     }
 
-    const findRefs = (obj: any, visited = new Set(), currentDepth = 0): string[] => {
-      if (currentDepth >= depth || !obj || typeof obj !== 'object') return [];
-
-      const refs: string[] = [];
-
-      if (obj.$ref && typeof obj.$ref === 'string') {
-        const refName = obj.$ref.split('/').pop();
-        if (refName && !visited.has(refName)) {
-          refs.push(refName);
-          visited.add(refName);
-          if (schemas[refName]) {
-            refs.push(...findRefs(schemas[refName], visited, currentDepth + 1));
-          }
-        }
-      }
-
-      if (Array.isArray(obj)) {
-        obj.forEach(item => refs.push(...findRefs(item, visited, currentDepth)));
-      } else {
-        Object.values(obj).forEach(value => refs.push(...findRefs(value, visited, currentDepth)));
-      }
-
-      return [...new Set(refs)];
-    };
-
-    const dependencies = direction === 'dependents' ? [] : findRefs(schemas[schemaName]);
-
-    const dependents = direction === 'dependencies' ? [] : Object.entries(schemas)
-      .filter(([name]) => name !== schemaName)
-      .filter(([_, schema]) => findRefs(schema).includes(schemaName))
-      .map(([name]) => name);
+    const maxDepth = Math.min(Math.max(Number(depth), 1), 15);
+    const depsInfo = direction === 'dependents' ? { dependencies: [], cycles: [] } : index.getSchemaDependencies(schemaName, maxDepth);
+    const dependents = direction === 'dependencies' ? [] : index.getSchemaDependents(schemaName, maxDepth);
 
     return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          schema: schemaName,
-          dependencies: dependencies.length > 0 ? dependencies : undefined,
-          dependents: dependents.length > 0 ? dependents : undefined,
-          dependencyTree: direction !== 'dependents' ? this.buildDependencyTree(schemaName, schemas, depth) : undefined
-        }, null, 2)
-      }],
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              schema: schemaName,
+              dependencies: depsInfo.dependencies.length > 0 ? depsInfo.dependencies : undefined,
+              dependents: dependents.length > 0 ? dependents : undefined,
+              cycles: depsInfo.cycles.length > 0 ? depsInfo.cycles : undefined,
+              usedByEndpoints: index.schemaUsedByEndpoints.get(schemaName) || [],
+              dependencyTree:
+                direction !== 'dependents' ? index.buildDependencyTree(schemaName, maxDepth) : undefined,
+            },
+            null,
+            2
+          ),
+        },
+      ],
     };
   }
 
-  private buildDependencyTree(schemaName: string, schemas: any, maxDepth: number, visited = new Set(), depth = 0): any {
-    if (depth >= maxDepth || visited.has(schemaName) || !schemas[schemaName]) {
-      return { name: schemaName, circular: visited.has(schemaName) };
-    }
-
-    visited.add(schemaName);
-    const schema = schemas[schemaName];
-    const refs = this.extractDirectRefs(schema);
-
-    return {
-      name: schemaName,
-      dependencies: refs.map(ref => this.buildDependencyTree(ref, schemas, maxDepth, new Set(visited), depth + 1))
-    };
-  }
-
-  private extractDirectRefs(obj: any): string[] {
-    const refs: string[] = [];
-
-    if (!obj || typeof obj !== 'object') return refs;
-
-    if (obj.$ref && typeof obj.$ref === 'string') {
-      const refName = obj.$ref.split('/').pop();
-      if (refName) refs.push(refName);
-    }
-
-    if (Array.isArray(obj)) {
-      obj.forEach(item => refs.push(...this.extractDirectRefs(item)));
-    } else {
-      Object.values(obj).forEach(value => refs.push(...this.extractDirectRefs(value)));
-    }
-
-    return [...new Set(refs)];
-  }
-
-  private async validateRequestExamples(args: any) {
-    if (!this.currentSpec) {
+  private validateRequestExamples(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification loaded.' }],
         isError: true,
       };
     }
 
-    const { endpoint, strictMode = false } = args;
-    const results: any[] = [];
-
-    const validateExample = (example: any, schema: any, path: string): any[] => {
-      const errors: any[] = [];
-
-      if (!schema || !example) return errors;
-
-      // Handle $ref
-      if (schema.$ref) {
-        const refName = schema.$ref.split('/').pop();
-        if (this.currentSpec?.components?.schemas?.[refName]) {
-          return validateExample(example, this.currentSpec.components.schemas[refName], path);
-        }
-        return errors;
-      }
-
-      // Type validation
-      if (schema.type) {
-        const actualType = Array.isArray(example) ? 'array' : typeof example;
-        const expectedType = schema.type === 'integer' ? 'number' : schema.type;
-
-        if (actualType !== expectedType) {
-          errors.push({
-            path,
-            error: `Type mismatch: expected ${expectedType}, got ${actualType}`,
-            expected: expectedType,
-            actual: actualType
-          });
-        }
-
-        // Additional validations
-        if (schema.type === 'string') {
-          if (schema.minLength && example.length < schema.minLength) {
-            errors.push({ path, error: `String too short: ${example.length} < ${schema.minLength}` });
-          }
-          if (schema.maxLength && example.length > schema.maxLength) {
-            errors.push({ path, error: `String too long: ${example.length} > ${schema.maxLength}` });
-          }
-          if (schema.pattern && !new RegExp(schema.pattern).test(example)) {
-            errors.push({ path, error: `String doesn't match pattern: ${schema.pattern}` });
-          }
-          if (schema.enum && !schema.enum.includes(example)) {
-            errors.push({ path, error: `Value not in enum: ${schema.enum.join(', ')}` });
-          }
-        }
-
-        if (schema.type === 'number' || schema.type === 'integer') {
-          if (schema.minimum !== undefined && example < schema.minimum) {
-            errors.push({ path, error: `Number too small: ${example} < ${schema.minimum}` });
-          }
-          if (schema.maximum !== undefined && example > schema.maximum) {
-            errors.push({ path, error: `Number too large: ${example} > ${schema.maximum}` });
-          }
-        }
-
-        if (schema.type === 'object' && schema.properties) {
-          // Check required properties
-          if (schema.required) {
-            schema.required.forEach((reqProp: string) => {
-              if (!(reqProp in example)) {
-                errors.push({ path: `${path}.${reqProp}`, error: `Required property missing` });
-              }
-            });
-          }
-
-          // Validate properties
-          Object.entries(example).forEach(([prop, value]) => {
-            if (schema.properties[prop]) {
-              errors.push(...validateExample(value, schema.properties[prop], `${path}.${prop}`));
-            } else if (strictMode) {
-              errors.push({ path: `${path}.${prop}`, error: `Additional property not allowed in strict mode` });
-            }
-          });
-        }
-
-        if (schema.type === 'array' && schema.items) {
-          example.forEach((item: any, index: number) => {
-            errors.push(...validateExample(item, schema.items, `${path}[${index}]`));
-          });
-        }
-      }
-
-      return errors;
-    };
-
-    const endpointsToCheck = endpoint
-      ? this.currentEndpoints.filter(ep => `${ep.method.toUpperCase()}:${ep.path}` === endpoint)
-      : this.currentEndpoints;
-
-    endpointsToCheck.forEach(ep => {
-      const endpointId = `${ep.method.toUpperCase()} ${ep.path}`;
-
-      // Check request body examples
-      if (ep.requestBody?.content) {
-        Object.entries(ep.requestBody.content).forEach(([mediaType, content]: [string, any]) => {
-          if (content.schema && content.example) {
-            const errors = validateExample(content.example, content.schema, 'requestBody');
-            if (errors.length > 0) {
-              results.push({
-                endpoint: endpointId,
-                type: 'request',
-                mediaType,
-                errors
-              });
-            }
-          }
-        });
-      }
-
-      // Check response examples
-      Object.entries(ep.responses).forEach(([statusCode, response]: [string, any]) => {
-        if (response.content) {
-          Object.entries(response.content).forEach(([mediaType, content]: [string, any]) => {
-            if (content.schema && content.example) {
-              const errors = validateExample(content.example, content.schema, 'response');
-              if (errors.length > 0) {
-                results.push({
-                  endpoint: endpointId,
-                  type: 'response',
-                  statusCode,
-                  mediaType,
-                  errors
-                });
-              }
-            }
-          });
-        }
-      });
+    const report = validateSpecExamples(entry.index, {
+      endpoint: args.endpoint,
+      strictMode: Boolean(args.strictMode),
     });
 
     return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          validationMode: strictMode ? 'strict' : 'lenient',
-          totalIssues: results.reduce((sum, r) => sum + r.errors.length, 0),
-          results
-        }, null, 2)
-      }],
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
     };
   }
 
-  private async extractAuthPatterns(args: any) {
-    if (!this.currentSpec) {
+  private extractAuthPatterns(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification loaded.' }],
         isError: true,
       };
     }
 
-    const { includeEndpointMapping = true, analyzeScopes = true } = args;
-
-    const authSchemes = this.currentSpec.components?.securitySchemes || {};
-    const globalSecurity = this.currentSpec.security || [];
-
-    const analysis = {
-      securitySchemes: Object.entries(authSchemes).map(([name, scheme]: [string, any]) => ({
-        name,
-        type: scheme.type,
-        description: scheme.description,
-        details: this.extractSecurityDetails(scheme)
-      })),
-      globalSecurity: globalSecurity,
-      endpointSecurity: includeEndpointMapping ? this.analyzeEndpointSecurity() : undefined,
-      scopeAnalysis: analyzeScopes ? this.analyzeOAuthScopes(authSchemes) : undefined,
-      recommendations: this.generateSecurityRecommendations(authSchemes, globalSecurity)
-    };
-
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify(analysis, null, 2)
-      }],
-    };
-  }
-
-  private extractSecurityDetails(scheme: any): any {
-    const details: any = { type: scheme.type };
-
-    switch (scheme.type) {
-      case 'apiKey':
-        details.in = scheme.in;
-        details.name = scheme.name;
-        break;
-      case 'http':
-        details.scheme = scheme.scheme;
-        details.bearerFormat = scheme.bearerFormat;
-        break;
-      case 'oauth2':
-        details.flows = scheme.flows;
-        if (scheme.flows) {
-          Object.entries(scheme.flows).forEach(([flowType, flow]: [string, any]) => {
-            if (flow.scopes) {
-              details.availableScopes = Object.keys(flow.scopes);
-            }
-          });
-        }
-        break;
-      case 'openIdConnect':
-        details.openIdConnectUrl = scheme.openIdConnectUrl;
-        break;
-    }
-
-    return details;
-  }
-
-  private analyzeEndpointSecurity(): any[] {
-    return this.currentEndpoints.map(endpoint => ({
-      endpoint: `${endpoint.method.toUpperCase()} ${endpoint.path}`,
-      security: endpoint.security || [],
-      authRequired: (endpoint.security || []).length > 0,
-      authOptions: (endpoint.security || []).map(sec => Object.keys(sec)).flat()
-    }));
-  }
-
-  private analyzeOAuthScopes(authSchemes: any): any {
-    const oauthSchemes = Object.entries(authSchemes).filter(([_, scheme]: [string, any]) => scheme.type === 'oauth2');
-
-    if (oauthSchemes.length === 0) return null;
-
-    const scopeUsage: { [scope: string]: string[] } = {};
-
-    // Analyze scope usage across endpoints
-    this.currentEndpoints.forEach(endpoint => {
-      const endpointId = `${endpoint.method.toUpperCase()} ${endpoint.path}`;
-      (endpoint.security || []).forEach(sec => {
-        Object.entries(sec).forEach(([schemeName, scopes]: [string, string[]]) => {
-          if (scopes && Array.isArray(scopes)) {
-            scopes.forEach(scope => {
-              if (!scopeUsage[scope]) scopeUsage[scope] = [];
-              scopeUsage[scope].push(endpointId);
-            });
-          }
-        });
-      });
+    const report = analyzeAuthPatterns(entry.index, {
+      includeEndpointMapping: args.includeEndpointMapping !== false,
+      analyzeScopes: args.analyzeScopes !== false,
+      limit: args.limit,
+      offset: args.offset,
     });
 
     return {
-      totalScopes: Object.keys(scopeUsage).length,
-      scopeUsage,
-      unusedScopes: this.findUnusedOAuthScopes(oauthSchemes, scopeUsage)
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
     };
   }
 
-  private findUnusedOAuthScopes(oauthSchemes: any[], scopeUsage: { [scope: string]: string[] }): string[] {
-    const definedScopes = new Set<string>();
-
-    oauthSchemes.forEach(([_, scheme]: [string, any]) => {
-      if (scheme.flows) {
-        Object.values(scheme.flows).forEach((flow: any) => {
-          if (flow.scopes) {
-            Object.keys(flow.scopes).forEach(scope => definedScopes.add(scope));
-          }
-        });
-      }
-    });
-
-    const usedScopes = new Set(Object.keys(scopeUsage));
-    return Array.from(definedScopes).filter(scope => !usedScopes.has(scope));
-  }
-
-  private generateSecurityRecommendations(authSchemes: any, globalSecurity: any[]): string[] {
-    const recommendations: string[] = [];
-
-    if (Object.keys(authSchemes).length === 0) {
-      recommendations.push('Consider adding authentication schemes to secure your API');
-    }
-
-    if (globalSecurity.length === 0) {
-      recommendations.push('Consider setting global security requirements');
-    }
-
-    const hasOAuth = Object.values(authSchemes).some((scheme: any) => scheme.type === 'oauth2');
-    const hasApiKey = Object.values(authSchemes).some((scheme: any) => scheme.type === 'apiKey');
-
-    if (hasApiKey && !hasOAuth) {
-      recommendations.push('Consider implementing OAuth2 for better security than API keys alone');
-    }
-
-    const unsecuredEndpoints = this.currentEndpoints.filter(ep => !ep.security || ep.security.length === 0);
-    if (unsecuredEndpoints.length > 0) {
-      recommendations.push(`${unsecuredEndpoints.length} endpoints have no security requirements`);
-    }
-
-    return recommendations;
-  }
-
-  private async generateMockData(args: any) {
-    if (!this.currentSpec) {
+  private generateMockData(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification loaded.' }],
         isError: true,
       };
     }
 
-    const { schemaName, endpoint, count = 3, realistic = true, format = 'json' } = args;
+    const index = entry.index;
+    const {
+      schemaName,
+      endpoint,
+      target = 'request',
+      statusCode,
+      count = 3,
+      realistic = true,
+      seed,
+      format = 'json',
+    } = args;
 
-    const generateMockValue = (schema: any, fieldName?: string): any => {
-      if (!schema) return null;
-
-      // Handle $ref
-      if (schema.$ref) {
-        const refName = schema.$ref.split('/').pop();
-        if (this.currentSpec?.components?.schemas?.[refName]) {
-          return generateMockValue(this.currentSpec.components.schemas[refName], fieldName);
-        }
-        return null;
-      }
-
-      // Use example if available
-      if (schema.example !== undefined) {
-        return schema.example;
-      }
-
-      // Handle enum
-      if (schema.enum) {
-        return schema.enum[Math.floor(Math.random() * schema.enum.length)];
-      }
-
-      // Generate based on type
-      switch (schema.type) {
-        case 'string':
-          return this.generateStringValue(schema, fieldName, realistic);
-        case 'number':
-        case 'integer':
-          return this.generateNumberValue(schema);
-        case 'boolean':
-          return Math.random() > 0.5;
-        case 'array':
-          const arrayLength = Math.min(count, 5);
-          return Array.from({ length: arrayLength }, () =>
-            generateMockValue(schema.items, fieldName));
-        case 'object':
-          if (schema.properties) {
-            const obj: any = {};
-            Object.entries(schema.properties).forEach(([propName, propSchema]) => {
-              const isRequired = schema.required?.includes(propName);
-              if (isRequired || Math.random() > 0.3) {
-                obj[propName] = generateMockValue(propSchema, propName);
-              }
-            });
-            return obj;
-          }
-          return {};
-        default:
-          return null;
-      }
-    };
-
-    let mockData: any[] = [];
+    const clampedCount = Math.min(Math.max(Number(count), 1), 50);
+    let targetSchema: any = null;
 
     if (schemaName) {
-      const schema = this.currentSpec.components?.schemas?.[schemaName];
-      if (!schema) {
+      targetSchema = index.getSchema(schemaName);
+      if (!targetSchema) {
         return {
           content: [{ type: 'text', text: `Schema '${schemaName}' not found.` }],
           isError: true,
         };
       }
-      mockData = Array.from({ length: count }, () => generateMockValue(schema));
     } else if (endpoint) {
-      const [method, path] = endpoint.split(':');
-      const ep = this.currentEndpoints.find(e =>
-        e.method.toUpperCase() === method.toUpperCase() && e.path === path);
-
+      const colonIdx = String(endpoint).indexOf(':');
+      const method = colonIdx > 0 ? endpoint.slice(0, colonIdx).trim() : '';
+      const path = colonIdx > 0 ? endpoint.slice(colonIdx + 1).trim() : '';
+      const ep = index.getEndpoint(method, path);
       if (!ep) {
         return {
           content: [{ type: 'text', text: `Endpoint '${endpoint}' not found.` }],
@@ -1831,265 +1350,408 @@ ${Object.entries(analytics.complexityDistribution)
         };
       }
 
-      // Generate mock data for request body
-      if (ep.requestBody?.content) {
-        const content = Object.values(ep.requestBody.content)[0] as any;
-        if (content.schema) {
-          mockData = Array.from({ length: count }, () => generateMockValue(content.schema));
-        }
+      if (target === 'response') {
+        const chosenCode =
+          statusCode ||
+          Object.keys(ep.responses).find((c) => c.startsWith('2')) ||
+          Object.keys(ep.responses)[0];
+        const resp = chosenCode ? ep.responses[chosenCode] : undefined;
+        const firstMedia = resp?.content ? Object.values(resp.content)[0] : undefined;
+        targetSchema = firstMedia?.schema;
+      } else if (ep.requestBody?.content) {
+        const firstMedia = Object.values(ep.requestBody.content)[0];
+        targetSchema = firstMedia?.schema;
       }
+    } else {
+      return {
+        content: [{ type: 'text', text: 'Provide either schemaName or endpoint.' }],
+        isError: true,
+      };
     }
 
-    let output = '';
+    const mockData = targetSchema
+      ? Array.from({ length: clampedCount }, (_, i) =>
+          generateMockValue(targetSchema, index, {
+            realistic,
+            seed: seed !== undefined ? Number(seed) + i : undefined,
+          })
+        )
+      : [];
+
+    let output: string;
     switch (format) {
       case 'javascript':
         output = `const mockData = ${JSON.stringify(mockData, null, 2)};`;
         break;
-      case 'typescript':
+      case 'typescript': {
         const typeName = schemaName || 'MockData';
         output = `const mockData: ${typeName}[] = ${JSON.stringify(mockData, null, 2)} as ${typeName}[];`;
         break;
+      }
       default:
         output = JSON.stringify(mockData, null, 2);
     }
 
-    return {
-      content: [{
-        type: 'text',
-        text: output
-      }],
-    };
+    return { content: [{ type: 'text', text: output }] };
   }
 
-  private generateStringValue(schema: any, fieldName?: string, realistic = true): string {
-    if (schema.format) {
-      switch (schema.format) {
-        case 'email':
-          return realistic ? `user${Math.floor(Math.random() * 1000)}@example.com` : 'user@example.com';
-        case 'uri':
-        case 'url':
-          return 'https://example.com';
-        case 'date':
-          return new Date().toISOString().split('T')[0];
-        case 'date-time':
-          return new Date().toISOString();
-        case 'uuid':
-          return '550e8400-e29b-41d4-a716-446655440000';
-      }
-    }
-
-    if (realistic && fieldName) {
-      const lowerName = fieldName.toLowerCase();
-      if (lowerName.includes('name')) return 'John Doe';
-      if (lowerName.includes('email')) return 'john.doe@example.com';
-      if (lowerName.includes('phone')) return '+1-555-123-4567';
-      if (lowerName.includes('address')) return '123 Main St, Anytown, USA';
-      if (lowerName.includes('id')) return 'abc123';
-      if (lowerName.includes('url')) return 'https://example.com';
-    }
-
-    const minLength = schema.minLength || 1;
-    const maxLength = Math.min(schema.maxLength || 20, 50);
-    const length = Math.floor(Math.random() * (maxLength - minLength + 1)) + minLength;
-
-    return 'lorem ipsum'.repeat(Math.ceil(length / 11)).substring(0, length);
-  }
-
-  private generateNumberValue(schema: any): number {
-    const min = schema.minimum || 0;
-    const max = schema.maximum || 100;
-    const value = Math.random() * (max - min) + min;
-    return schema.type === 'integer' ? Math.floor(value) : Math.round(value * 100) / 100;
-  }
-
-  private async findUnusedSchemas(args: any) {
-    if (!this.currentSpec || !this.currentSpec.components?.schemas) {
+  private findUnusedSchemas(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry || entry.index.schemaNames.length === 0) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification or schemas loaded.' }],
         isError: true,
       };
     }
 
-    const { includeIndirectReferences = true } = args;
-    const schemas = this.currentSpec.components.schemas;
-    const usedSchemas = new Set<string>();
-
-    // Find all $ref references in the spec
-    const findRefs = (obj: any): void => {
-      if (!obj || typeof obj !== 'object') return;
-
-      if (obj.$ref && typeof obj.$ref === 'string') {
-        const refName = obj.$ref.split('/').pop();
-        if (refName) usedSchemas.add(refName);
-      }
-
-      if (Array.isArray(obj)) {
-        obj.forEach(findRefs);
-      } else {
-        Object.values(obj).forEach(findRefs);
-      }
-    };
-
-    // Start with paths and components
-    findRefs(this.currentSpec.paths);
-    if (this.currentSpec.components) {
-      findRefs(this.currentSpec.components);
-    }
-
-    // If including indirect references, also check referenced schemas
-    if (includeIndirectReferences) {
-      let previousSize = 0;
-      while (usedSchemas.size !== previousSize) {
-        previousSize = usedSchemas.size;
-        Array.from(usedSchemas).forEach(schemaName => {
-          if (schemas[schemaName]) {
-            findRefs(schemas[schemaName]);
-          }
-        });
-      }
-    }
-
-    const allSchemas = Object.keys(schemas);
-    const unusedSchemas = allSchemas.filter(name => !usedSchemas.has(name));
-
+    const report = entry.index.getUnusedSchemas(args.includeIndirectReferences !== false);
     return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          totalSchemas: allSchemas.length,
-          usedSchemas: Array.from(usedSchemas).sort(),
-          unusedSchemas: unusedSchemas.sort(),
-          unusedCount: unusedSchemas.length,
-          usagePercentage: allSchemas.length > 0 ? Math.round((usedSchemas.size / allSchemas.length) * 100) : 0
-        }, null, 2)
-      }],
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
     };
   }
 
-  private async analyzeSchemaEvolution(args: any) {
-    if (!this.currentSpec || !this.currentSpec.components?.schemas) {
+  private analyzeSchemaEvolution(args: Record<string, any>) {
+    const entry = this.store.get(args.specId);
+    if (!entry || entry.index.schemaNames.length === 0) {
       return {
         content: [{ type: 'text', text: 'No OpenAPI specification or schemas loaded.' }],
         isError: true,
       };
     }
 
+    const index = entry.index;
     const { schemaName, suggestVersioning = true } = args;
-    const schemas = this.currentSpec.components.schemas;
 
-    if (schemaName && !schemas[schemaName]) {
+    const analyzeOne = (name: string) => {
+      const raw = index.getSchema(name);
+      const schema = (isReference(raw) ? index.resolver.resolve<Schema>(raw) : raw) || {};
+      const extensibility = assessExtensibility(schema);
+      const breakingChangeRisk = assessBreakingChangeRisk(schema);
+      const dependentsCount = index.getSchemaDependents(name, 3).length;
+      const usedByEndpoints = index.schemaUsedByEndpoints.get(name)?.length || 0;
+
+      return {
+        schemaName: name,
+        extensibility,
+        breakingChangeRisk,
+        blastRadius: {
+          dependentSchemas: dependentsCount,
+          endpointsUsingSchema: usedByEndpoints,
+        },
+        versioningStrategy: suggestVersioning
+          ? suggestVersioningStrategy(schema, extensibility)
+          : undefined,
+        evolutionRecommendations: generateEvolutionRecommendations(schema),
+      };
+    };
+
+    if (schemaName) {
+      if (!index.getSchema(schemaName)) {
+        return {
+          content: [{ type: 'text', text: `Schema '${schemaName}' not found.` }],
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(analyzeOne(schemaName), null, 2) }],
+      };
+    }
+
+    const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 200);
+    const offset = Math.max(Number(args.offset ?? 0), 0);
+    const allNames = index.schemaNames;
+    const pageNames = allNames.slice(offset, offset + limit);
+    const analyses = pageNames.map(analyzeOne);
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              overallAnalysis: {
+                totalSchemas: allNames.length,
+                returned: analyses.length,
+                offset,
+                hasMore: offset + analyses.length < allNames.length,
+                highRiskSchemas: analyses.filter((a) => a.breakingChangeRisk === 'high').length,
+                recommendationsCount: analyses.reduce((sum, a) => sum + a.evolutionRecommendations.length, 0),
+              },
+              schemaAnalyses: analyses,
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+
+  // --- New v2.0 Tools ---
+
+  private getSchemaDetails(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const index = entry.index;
+    const schemaName = String(args.schemaName || '');
+    const raw = index.getSchema(schemaName);
+    if (!raw) {
       return {
         content: [{ type: 'text', text: `Schema '${schemaName}' not found.` }],
         isError: true,
       };
     }
 
-    const analyzeSchema = (name: string, schema: any) => {
-      const analysis = {
-        schemaName: name,
-        extensibility: this.assessExtensibility(schema),
-        breakingChangeRisk: this.assessBreakingChangeRisk(schema),
-        versioningStrategy: suggestVersioning ? this.suggestVersioningStrategy(schema) : undefined,
-        evolutionRecommendations: this.generateEvolutionRecommendations(schema)
-      };
-      return analysis;
+    const maxDepth = Math.min(Math.max(Number(args.maxDepth ?? 4), 1), 10);
+    const dereferenced = index.resolver.dereferenceSchema(raw, { maxDepth });
+    const { dependencies, cycles } = index.getSchemaDependencies(schemaName, maxDepth);
+    const dependents = index.getSchemaDependents(schemaName, maxDepth);
+    const usedByEndpoints = index.schemaUsedByEndpoints.get(schemaName) || [];
+
+    const payload: Record<string, unknown> = {
+      schemaName,
+      dereferenced,
+      dependencies,
+      dependents,
+      cycles: cycles.length > 0 ? cycles : undefined,
+      usedByEndpoints,
     };
 
-    if (schemaName) {
-      const analysis = analyzeSchema(schemaName, schemas[schemaName]);
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify(analysis, null, 2)
-        }],
-      };
-    } else {
-      const analyses = Object.entries(schemas).map(([name, schema]) =>
-        analyzeSchema(name, schema));
-
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            overallAnalysis: {
-              totalSchemas: analyses.length,
-              highRiskSchemas: analyses.filter(a => a.breakingChangeRisk === 'high').length,
-              recommendationsCount: analyses.reduce((sum, a) => sum + a.evolutionRecommendations.length, 0)
-            },
-            schemaAnalyses: analyses
-          }, null, 2)
-        }],
-      };
-    }
-  }
-
-  private assessExtensibility(schema: any): string {
-    let score = 0;
-
-    if (schema.additionalProperties === true) score += 2;
-    if (schema.additionalProperties && typeof schema.additionalProperties === 'object') score += 1;
-    if (schema.oneOf || schema.anyOf) score += 2;
-    if (schema.allOf) score += 1;
-
-    if (score >= 3) return 'high';
-    if (score >= 1) return 'medium';
-    return 'low';
-  }
-
-  private assessBreakingChangeRisk(schema: any): string {
-    let risk = 0;
-
-    if (schema.required && schema.required.length > 0) risk += 2;
-    if (schema.additionalProperties === false) risk += 2;
-    if (schema.enum) risk += 1;
-    if (schema.pattern) risk += 1;
-    if (schema.minimum || schema.maximum) risk += 1;
-
-    if (risk >= 4) return 'high';
-    if (risk >= 2) return 'medium';
-    return 'low';
-  }
-
-  private suggestVersioningStrategy(schema: any): any {
-    const recommendations = [];
-
-    if (schema.required && schema.required.length > 0) {
-      recommendations.push('Consider making new fields optional to maintain backward compatibility');
+    if (args.includeTypeScript !== false) {
+      payload.typescript = generateTypeScriptTypes(index, {
+        schemaName,
+        includeRequestBodies: false,
+        includeResponses: false,
+        exportFormat: 'merged',
+      }).code;
     }
 
-    if (schema.additionalProperties === false) {
-      recommendations.push('Strict schema - consider versioning when adding new properties');
-    }
-
-    if (schema.enum) {
-      recommendations.push('Enum values - additions are usually safe, removals require major version');
+    if (args.includeMock !== false) {
+      payload.sampleMock = generateMockValue(raw, index, { seed: 42, realistic: true });
     }
 
     return {
-      strategy: this.assessExtensibility(schema) === 'high' ? 'minor-version-friendly' : 'requires-careful-versioning',
-      recommendations
+      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     };
   }
 
-  private generateEvolutionRecommendations(schema: any): string[] {
-    const recommendations = [];
+  private getEndpointBundle(args: Record<string, any>) {
+    const entry = this.requireEntry(args.specId);
+    const index = entry.index;
+    const endpoint = this.resolveEndpoint(index, args);
+    const language = (args.language || 'typescript') as CodeExampleLanguage;
+    const maxDepth = Math.min(Math.max(Number(args.maxDepth ?? 4), 1), 10);
+    const includeZod = Boolean(args.includeZod);
 
-    if (!schema.description) {
-      recommendations.push('Add comprehensive description for better documentation');
+    // Collect TypeScript types for all schemas referenced by this endpoint (plus direct transitive deps)
+    const relevantSchemas = new Set<string>();
+    for (const s of endpoint.referencedSchemas || []) {
+      relevantSchemas.add(s);
+      for (const dep of index.getSchemaDependencies(s, 3).dependencies) {
+        relevantSchemas.add(dep);
+      }
     }
 
-    if (schema.type === 'object' && !schema.additionalProperties) {
-      recommendations.push('Consider allowing additionalProperties for future extensibility');
+    const typeBlocks: string[] = [];
+    for (const sName of Array.from(relevantSchemas).sort()) {
+      const gen = generateTypeScriptTypes(index, {
+        schemaName: sName,
+        includeRequestBodies: false,
+        includeResponses: false,
+        exportFormat: 'merged',
+        includeZod,
+      });
+      typeBlocks.push(gen.code);
     }
 
-    if (schema.required && schema.required.length > 3) {
-      recommendations.push('High number of required fields may make evolution difficult');
-    }
+    const reqMedia = endpoint.requestBody?.content?.['application/json'] ||
+      (endpoint.requestBody?.content ? Object.values(endpoint.requestBody.content)[0] : undefined);
+    const okResp =
+      endpoint.responses['200'] ||
+      endpoint.responses['201'] ||
+      Object.values(endpoint.responses)[0];
+    const respMedia = okResp?.content?.['application/json'] ||
+      (okResp?.content ? Object.values(okResp.content)[0] : undefined);
 
-    if (!schema.example && !schema.examples) {
-      recommendations.push('Add examples to help with testing and documentation');
-    }
+    const bundle = {
+      endpoint: {
+        method: endpoint.method,
+        path: endpoint.path,
+        fullUrl: `${resolveBaseUrl(index)}${endpoint.path}`,
+        operationId: endpoint.operationId,
+        summary: endpoint.summary,
+        description: endpoint.description,
+        deprecated: endpoint.deprecated,
+        tags: endpoint.tags,
+        effectiveSecurity: endpoint.effectiveSecurity,
+      },
+      parameters: endpoint.parameters.map((p) => ({
+        name: p.name,
+        in: p.in,
+        required: Boolean(p.required),
+        description: p.description,
+        type: schemaToTypeScriptInline(p.schema, index),
+      })),
+      requestBody: reqMedia?.schema
+        ? {
+            required: Boolean(endpoint.requestBody?.required),
+            schema: index.resolver.dereferenceSchema(reqMedia.schema, { maxDepth }),
+            sample: generateMockValue(reqMedia.schema, index, { seed: 42, realistic: true }),
+          }
+        : null,
+      primaryResponse: respMedia?.schema
+        ? {
+            schema: index.resolver.dereferenceSchema(respMedia.schema, { maxDepth }),
+            sample: generateMockValue(respMedia.schema, index, { seed: 42, realistic: true }),
+          }
+        : null,
+      types: typeBlocks.join('\n\n') || null,
+      codeExample: {
+        language,
+        code: generateCodeExample(endpoint, index, language),
+      },
+    };
 
-    return recommendations;
+    return {
+      content: [{ type: 'text', text: JSON.stringify(bundle, null, 2) }],
+    };
   }
+
+  private async diffSpecsTool(args: Record<string, any>) {
+    const baseEntry = this.requireEntry(args.baseSpecId);
+
+    let targetIndex: SpecIndex;
+    if (args.targetSpecId) {
+      targetIndex = this.requireEntry(args.targetSpecId).index;
+    } else if (args.targetSource) {
+      const tempStore = new SpecStore({
+        rootDir: this.store.rootDir,
+        allowPrivateNetwork: this.store.allowPrivateNetwork,
+      });
+      const sourceType = args.targetSourceType || 'text';
+      if (sourceType === 'url') {
+        targetIndex = (await tempStore.loadFromUrl(args.targetSource)).entry.index;
+      } else if (sourceType === 'file') {
+        targetIndex = tempStore.loadFromFile(args.targetSource).entry.index;
+      } else {
+        targetIndex = tempStore.loadFromText(args.targetSource).entry.index;
+      }
+    } else {
+      throw new Error('Provide either targetSpecId (another loaded spec) or targetSource to diff against.');
+    }
+
+    const report = diffSpecs(baseEntry.index, targetIndex);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+    };
+  }
+
+  private listSpecsTool(args: Record<string, any>) {
+    const action = args.action || 'list';
+
+    if (action === 'switch') {
+      if (!args.specId) throw new Error('specId is required when action is "switch".');
+      const entry = this.store.switchActive(args.specId);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              { status: 'switched', activeSpecId: entry.metadata.specId, metadata: entry.metadata },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+
+    if (action === 'remove') {
+      if (!args.specId) throw new Error('specId is required when action is "remove".');
+      const removed = this.store.remove(args.specId);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              { status: removed ? 'removed' : 'not_found', specId: args.specId, activeSpecId: this.store.getActiveSpecId() },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              activeSpecId: this.store.getActiveSpecId(),
+              revision: this.store.getRevision(),
+              specs: this.store.list(),
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+}
+
+function assessExtensibility(schema: Schema): 'low' | 'medium' | 'high' {
+  let score = 0;
+  if (schema.additionalProperties === true) score += 2;
+  if (schema.additionalProperties && typeof schema.additionalProperties === 'object') score += 1;
+  if (schema.oneOf || schema.anyOf) score += 2;
+  if (schema.allOf) score += 1;
+  if (score >= 3) return 'high';
+  if (score >= 1) return 'medium';
+  return 'low';
+}
+
+function assessBreakingChangeRisk(schema: Schema): 'low' | 'medium' | 'high' {
+  let risk = 0;
+  if (schema.required && schema.required.length > 0) risk += 2;
+  if (schema.additionalProperties === false) risk += 2;
+  if (schema.enum) risk += 1;
+  if (schema.pattern) risk += 1;
+  if (schema.minimum !== undefined || schema.maximum !== undefined) risk += 1;
+  if (risk >= 4) return 'high';
+  if (risk >= 2) return 'medium';
+  return 'low';
+}
+
+function suggestVersioningStrategy(schema: Schema, extensibility: string) {
+  const recommendations: string[] = [];
+  if (schema.required && schema.required.length > 0) {
+    recommendations.push('Keep new fields optional to preserve backward compatibility.');
+  }
+  if (schema.additionalProperties === false) {
+    recommendations.push('Strict additionalProperties: false — bump major version when introducing new fields.');
+  }
+  if (schema.enum) {
+    recommendations.push('Enum removals are breaking; prefer additive values or extensible strings.');
+  }
+  return {
+    strategy: extensibility === 'high' ? 'minor-version-friendly' : 'requires-careful-versioning',
+    recommendations,
+  };
+}
+
+function generateEvolutionRecommendations(schema: Schema): string[] {
+  const recs: string[] = [];
+  if (!schema.description) recs.push('Add a clear schema description.');
+  if (schema.type === 'object' && schema.additionalProperties === undefined) {
+    recs.push('Explicitly declare additionalProperties behavior for predictable schema evolution.');
+  }
+  if (schema.required && schema.required.length > 3) {
+    recs.push('High number of required properties increases coupling for clients.');
+  }
+  if (schema.example === undefined && !schema.examples) {
+    recs.push('Add representative examples for contract testing and documentation.');
+  }
+  return recs;
 }

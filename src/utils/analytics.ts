@@ -1,73 +1,67 @@
-import { EndpointData, AnalyticsData } from '../types/openapi.js';
+import { EndpointData, AnalyticsData, OpenAPISpec } from '../types/openapi.js';
 
-export function generateAnalytics(endpoints: EndpointData[]): AnalyticsData {
-  const methodDistribution: { [method: string]: number } = {};
-  const tagDistribution: { [tag: string]: number } = {};
-  const complexityDistribution: { [complexity: string]: number } = {};
-  const responseCodeDistribution: { [code: string]: number } = {};
-  const securitySchemes = new Set<string>();
+export function generateAnalytics(endpoints: EndpointData[], spec?: OpenAPISpec | null): AnalyticsData {
+  const methodDistribution: Record<string, number> = {};
+  const tagDistribution: Record<string, number> = {};
+  const complexityDistribution: Record<string, number> = {};
+  const responseCodeDistribution: Record<string, number> = {};
+  const securitySchemes = new Set<string>(Object.keys(spec?.components?.securitySchemes || {}));
   const pathPatterns = new Set<string>();
-  
+
   let deprecatedCount = 0;
   let totalParameters = 0;
+  let securedEndpointCount = 0;
+  let unsecuredEndpointCount = 0;
 
-  endpoints.forEach(endpoint => {
-    // Method distribution
+  for (const endpoint of endpoints) {
     methodDistribution[endpoint.method] = (methodDistribution[endpoint.method] || 0) + 1;
 
-    // Tag distribution
-    endpoint.tags.forEach(tag => {
+    for (const tag of endpoint.tags) {
       tagDistribution[tag] = (tagDistribution[tag] || 0) + 1;
-    });
+    }
 
-    // Complexity distribution
     const complexity = endpoint.complexity || 'medium';
     complexityDistribution[complexity] = (complexityDistribution[complexity] || 0) + 1;
 
-    // Response code distribution
-    Object.keys(endpoint.responses).forEach(code => {
+    for (const code of Object.keys(endpoint.responses)) {
       responseCodeDistribution[code] = (responseCodeDistribution[code] || 0) + 1;
-    });
-
-    // Security schemes
-    if (endpoint.security) {
-      endpoint.security.forEach(sec => {
-        Object.keys(sec).forEach(scheme => {
-          securitySchemes.add(scheme);
-        });
-      });
     }
 
-    // Path patterns
+    const effectiveSec = endpoint.effectiveSecurity ?? endpoint.security ?? [];
+    if (effectiveSec.length > 0) {
+      securedEndpointCount++;
+      for (const sec of effectiveSec) {
+        for (const scheme of Object.keys(sec)) {
+          securitySchemes.add(scheme);
+        }
+      }
+    } else {
+      unsecuredEndpointCount++;
+    }
+
     const pathSegments = endpoint.path.split('/').filter(Boolean);
     if (pathSegments.length > 0) {
-      // Extract base path pattern
-      const basePattern = `/${pathSegments[0]}`;
-      pathPatterns.add(basePattern);
-      
-      // Extract common patterns
-      const pattern = endpoint.path.replace(/\{[^}]+\}/g, '{id}');
-      pathPatterns.add(pattern);
+      pathPatterns.add(`/${pathSegments[0]}`);
+      pathPatterns.add(endpoint.path.replace(/\{[^}]+\}/g, '{id}'));
     }
 
-    // Count deprecated
-    if (endpoint.deprecated) {
-      deprecatedCount++;
-    }
-
-    // Count parameters
+    if (endpoint.deprecated) deprecatedCount++;
     totalParameters += endpoint.parameters.length;
-  });
+  }
 
   return {
     totalEndpoints: endpoints.length,
+    totalSchemas: Object.keys(spec?.components?.schemas || {}).length,
+    totalWebhooks: Object.keys(spec?.webhooks || {}).length,
     methodDistribution,
     tagDistribution,
     complexityDistribution,
     deprecatedCount,
-    securitySchemes: Array.from(securitySchemes),
+    securitySchemes: Array.from(securitySchemes).sort(),
+    securedEndpointCount,
+    unsecuredEndpointCount,
     averageParametersPerEndpoint: endpoints.length > 0 ? totalParameters / endpoints.length : 0,
-    pathPatterns: Array.from(pathPatterns).slice(0, 20), // Limit to top 20 patterns
-    responseCodeDistribution
+    pathPatterns: Array.from(pathPatterns).slice(0, 20),
+    responseCodeDistribution,
   };
 }
